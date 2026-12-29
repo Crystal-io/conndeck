@@ -1,0 +1,28 @@
+{
+  "_": "Пример. Скопируйте в папку my и поправьте. Дополняет desk/catalog.json",
+  "projects": {
+    "my-app": {
+      "does": "Коротко о проекте",
+      "tasks": [
+        {
+          "checklist": "docs/PROGRESS.md"
+        }
+      ]
+    },
+    "my-site": {
+      "does": "Личный сайт",
+      "tasks": [
+        {
+          "milestones": "ROADMAP.md"
+        }
+      ]
+    }
+  },
+  "model_folders": [],
+  "models": [],
+  "skills": {
+    "Разработка и качество": {
+      "my-skill": "Что делает мой скилл"
+    }
+  }
+}

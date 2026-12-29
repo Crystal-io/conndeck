@@ -1,0 +1,72 @@
+{
+  "_": "Пример. Скопируйте в папку my и поправьте. Описание полей в README.ru.md",
+  "project_roots": [
+    "D:\\Projects"
+  ],
+  "projects": [
+    {
+      "name": "Отдельная папка",
+      "folder": "D:\\Another"
+    }
+  ],
+  "agents": [
+    {
+      "id": "weekly-research",
+      "name": "Исследователь",
+      "project": "my-site",
+      "role": "Исследователь",
+      "does": "Раз в неделю ищет новое и пишет отчёт",
+      "source": {
+        "type": "app_task",
+        "task_id": "weekly-research"
+      },
+      "result_file": "D:\\Projects\\my-site\\reports\\{date}.md",
+      "weekly_limit_usd": null
+    },
+    {
+      "id": "nightly-review",
+      "name": "Ночная проверка",
+      "project": "my-app",
+      "role": "Проверяющий",
+      "does": "Проверяет изменения за день",
+      "source": {
+        "type": "logs",
+        "folder": "D:\\Projects\\my-app",
+        "entrypoint": "sdk-cli",
+        "prompt_starts": "Проверь изменения"
+      },
+      "schedule_text": "каждую ночь",
+      "max_gap_hours": 36,
+      "weekly_limit_usd": 10
+    }
+  ],
+  "automations": [
+    {
+      "task": "MyApp-Backup",
+      "project": "my-app",
+      "does": "Копия базы"
+    },
+    {
+      "task": "MyApp-Web",
+      "project": "my-app",
+      "does": "Местная страница",
+      "always": true
+    }
+  ],
+  "remote": [],
+  "not_agents": [],
+  "copied_logs": [],
+  "ignore_folders": [
+    "%TEMP%"
+  ],
+  "alerts": {
+    "notifications": true,
+    "limit_five_hour": 80,
+    "limit_week": 80,
+    "usd_per_hour": null
+  },
+  "backup": {
+    "folder": null,
+    "keep": 7
+  }
+}

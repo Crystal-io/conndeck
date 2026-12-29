@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>ConnDeck</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<a class="skip" href="#main">К содержимому</a>
+<nav class="side" id="side" aria-label="Разделы и проекты"></nav>
+<div class="scrim" id="scrim" hidden></div>
+<div class="page">
+  <header class="top">
+    <button class="icon menu" id="menu" type="button" aria-label="Открыть меню" aria-controls="side"></button>
+    <button class="jump" id="jump" type="button" aria-label="Поиск и команды" title="Поиск и команды (Ctrl+K)"></button>
+    <div class="limits" id="limits" aria-label="Лимиты подписки"></div>
+    <div class="live" id="live"></div>
+    <button class="icon" id="bell" type="button"></button>
+    <button class="icon" id="theme" type="button"></button>
+  </header>
+  <main id="main" tabindex="-1"><p class="quiet">Собираю данные…</p></main>
+</div>
+<dialog id="palette" aria-label="Поиск и команды">
+  <input id="pq" type="text" role="combobox" aria-expanded="true" aria-controls="plist" autocomplete="off" placeholder="Проект, задача, скилл, модель или команда…">
+  <ul id="plist" role="listbox"></ul>
+  <p class="hintbar"><kbd>↑</kbd><kbd>↓</kbd> выбрать <kbd>Enter</kbd> открыть <kbd>Esc</kbd> закрыть</p>
+</dialog>
+<dialog id="ask" aria-labelledby="asktext">
+  <p id="asktext"></p>
+  <form method="dialog">
+    <button class="act ghost" value="no" autofocus>Отмена</button>
+    <button class="act solid" value="yes" id="askyes">Подтвердить</button>
+  </form>
+</dialog>
+<div id="tip" role="tooltip" hidden></div>
+<div id="say" role="status" hidden></div>
+<noscript>Для этой страницы нужен JavaScript.</noscript>
+<script src="/app.js"></script>
+</body>
+</html>
