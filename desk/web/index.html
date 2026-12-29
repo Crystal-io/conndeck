@@ -34,6 +34,27 @@
     <button class="act solid" value="yes" id="askyes">Подтвердить</button>
   </form>
 </dialog>
+<dialog id="launch" aria-labelledby="ltitle">
+  <form id="lform" method="dialog">
+    <h2 id="ltitle">Новый агент</h2>
+    <label for="lplace">Компьютер</label>
+    <select id="lplace"></select>
+    <label for="lproject">Проект</label>
+    <select id="lproject"></select>
+    <label for="lprompt">Задание</label>
+    <textarea id="lprompt" rows="6" maxlength="8000" placeholder="Что сделать и какой результат нужен"></textarea>
+    <div class="pair">
+      <div><label for="lmodel">Модель</label><select id="lmodel"></select></div>
+      <div><label for="lmode">Права</label><select id="lmode"></select></div>
+    </div>
+    <p class="small soft" id="lhint"></p>
+    <p class="note" id="lerror" role="alert" hidden></p>
+    <div class="end">
+      <button class="act" type="button" id="lcancel">Отмена</button>
+      <button class="act solid" type="submit" id="lgo">Запустить</button>
+    </div>
+  </form>
+</dialog>
 <div id="tip" role="tooltip" hidden></div>
 <div id="say" role="status" hidden></div>
 <noscript>Для этой страницы нужен JavaScript.</noscript>

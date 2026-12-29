@@ -18,6 +18,7 @@ FILES = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"), 
 EVERY, SLOW_EVERY = 30, 300  # секунд: журналы и агенты; планировщик Windows и чужие серверы
 
 
+BODY = 40_000  # байт: в команду помещается задание агенту
 SHARE = 10  # секунд: вкладки и уведомления берут один готовый расчёт, а не считают каждый свой
 computing = threading.Lock()
 made = [0.0, None]  # когда посчитано и что
@@ -52,11 +53,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
-        good = self.ours() and self.headers.get("Origin") == "http://" + self.headers["Host"] and 0 < size < 4096
+        good = self.ours() and self.headers.get("Origin") == "http://" + self.headers["Host"] and 0 < size < BODY
         if not good or not secrets.compare_digest(self.headers.get("X-Desk-Token") or "", TOKEN):
             self.close_connection = True
             # короткое тело дочитываем и отбрасываем: иначе Windows обрывает соединение раньше, чем дойдёт отказ
-            if 0 < size < 4096:
+            if 0 < size < BODY:
                 self.rfile.read(size)
             return self.answer(403, "application/json", json.dumps({"error": "Страница устарела, обновите её"}, ensure_ascii=False).encode())
         if self.path != "/api/action":

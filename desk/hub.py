@@ -1,16 +1,22 @@
-"""Приём данных с других машин. Отдельный порт с одним действием: POST /ingest.
+"""Связь с другими машинами. Отдельный порт с двумя действиями: POST /ingest принимает данные, POST /work отдаёт команды.
 
 Настройка в data/hub.json: адрес `listen`, порт и отпечатки ключей машин (их пишет desk/newkey.py).
 Пока адрес не вписан, порт не открывается. Имя машины берётся по ключу, а не из присланного.
 Присланному не доверяем: берём только известные поля, проверяем тип и обрезаем длину.
 Машина не может изменить сессию этого компьютера или другой машины.
+
+Команды: главный ПК никуда не подключается. Машина сама спрашивает, нет ли для неё работы, и отвечает, что вышло.
+Очередь в памяти, команда выдаётся один раз. Не забрали вовремя: команда отменяется, позже она уже не выполнится.
 """
 import hashlib, http.server, json, re, secrets, threading, time, traceback
 
 import collect as C
+import launch
 
 PORT = 8791
 MAX_BODY = 4 * 2**20
+PICKUP, REPLY = 20, 120  # секунд: забрать команду и ответить на неё
+ONLINE = 120             # секунд: дольше без посылки, и машина считается отключённой
 TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z")
 
 
@@ -56,15 +62,20 @@ def snapshot(s):
     s = s if isinstance(s, dict) else {}
     limits = s.get("limits") if isinstance(s.get("limits"), dict) else {}
     number = lambda v: v if isinstance(v, (int, float)) else None
+    ctl = s.get("control") if isinstance(s.get("control"), dict) else None
     return {
         "open": [{"session": text(o.get("session"), 80), "name": text(o.get("name"), 120), "role": text(o.get("role"), 80), "project": text(o.get("project"), 120) or "Без проекта",
-                  "status": text(o.get("status"), 20), "waiting": text(o.get("waiting"), 80), "started": when(o.get("started"))} for o in records(s.get("open"), 200) if text(o.get("session"), 80)],
+                  "status": text(o.get("status"), 20), "job": text(o.get("job"), 20), "waiting": text(o.get("waiting"), 80), "started": when(o.get("started"))} for o in records(s.get("open"), 200) if text(o.get("session"), 80)],
         "programs": [{"project": text(p.get("project"), 120) or "Без проекта", "script": text(p.get("script"), 300) or "?", "started": when(p.get("started")), "mb": whole(p.get("mb")),
                       "ports": [whole(x) for x in (p.get("ports") if isinstance(p.get("ports"), list) else [])[:20]]} for p in records(s.get("programs"), 300)],
         "tasks": [{"name": text(t.get("name"), 200) or "?", "project": text(t.get("project"), 120) or "Без проекта", "state": text(t.get("state"), 20), "result": whole(t.get("result")),
                    "last": when(t.get("last")), "next": when(t.get("next"))} for t in records(s.get("tasks"), 300)],
         "limits": {"at": when(limits.get("at")), "five_hour": number(limits.get("five_hour")), "week": number(limits.get("week"))} if when(limits.get("at")) else None,
         "version": text(s.get("version"), 40),
+        # что машина разрешила делать с собой; без этого поля её можно только смотреть
+        "control": ctl and {"start": ctl.get("start") is True, "stop": ctl.get("stop") is True, "problem": text(ctl.get("problem"), 200),
+                            "modes": [m for m in launch.MODES if isinstance(ctl.get("modes"), list) and m in ctl["modes"]],
+                            "projects": [p[:120] for p in (ctl.get("projects") if isinstance(ctl.get("projects"), list) else [])[:300] if isinstance(p, str)]},
     }
 
 
@@ -124,6 +135,61 @@ def apply(con, machine, data):
         con.execute("INSERT OR REPLACE INTO machines VALUES(?,?,?,?)", (machine, C.iso(now), skew, json.dumps(snapshot(data.get("snapshot")), ensure_ascii=False)))
 
 
+# ------------------------------------------------------------------ команды
+
+class Order:
+    def __init__(self, machine, command):
+        self.id, self.machine, self.command = secrets.token_urlsafe(12), machine, command
+        self.taken, self.done, self.error = threading.Event(), threading.Event(), None
+
+
+orders, orders_lock = {}, threading.Lock()  # выданные и ждущие команды: {номер: Order}
+
+
+def order(machine, command):
+    """Отдаёт команду машине и ждёт ответа. Возвращает текст ошибки или None."""
+    con = C.db()
+    try:
+        row = con.execute("SELECT seen, snapshot FROM machines WHERE name=?", (machine,)).fetchone()
+    finally:
+        con.close()
+    if not row or machine not in settings().get("machines", {}):
+        return "Такой машины пульт не знает"
+    if (C.utcnow() - C.parse(row["seen"])).total_seconds() > ONLINE:
+        return f"{machine} не на связи"
+    if not (json.loads(row["snapshot"]).get("control") or {}).get("start" if command["action"] == "start" else "stop"):
+        return f"На {machine} это не разрешено: там пульту доступен только просмотр"
+    x = Order(machine, command)
+    with orders_lock:
+        orders[x.id] = x
+    try:
+        x.taken.wait(PICKUP)
+        with orders_lock:
+            if not x.taken.is_set():
+                del orders[x.id]
+                return f"{machine} не забрал команду, она отменена. Проверьте, что ноутбук не спит"
+        if not x.done.wait(REPLY):
+            return f"{machine} забрал команду, но не ответил. Посмотрите в списке сессий, выполнена ли она"
+        return x.error
+    finally:
+        with orders_lock:
+            orders.pop(x.id, None)
+
+
+def work(machine, data):
+    """Машина сообщает, что сделала, и забирает новое. Чужих команд она не видит и ответить на них не может."""
+    with orders_lock:
+        for d in records(data.get("done"), 50):
+            x = orders.get(text(d.get("id"), 40))
+            if x and x.machine == machine and x.taken.is_set():
+                x.error = text(d.get("error"), 400)
+                x.done.set()
+        new = [x for x in orders.values() if x.machine == machine and not x.taken.is_set()]
+        for x in new:
+            x.taken.set()
+    return {"orders": [{"id": x.id, **x.command} for x in new]}
+
+
 # ------------------------------------------------------------------ порт
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -136,7 +202,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             size = 0
         key = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
         machine = who(key) if key else None
-        if not machine or self.path != "/ingest" or not 0 < size <= MAX_BODY:
+        if not machine or self.path not in ("/ingest", "/work") or not 0 < size <= MAX_BODY:
             self.close_connection = True
             if 0 < size <= MAX_BODY:
                 self.rfile.read(size)  # иначе Windows обрывает соединение раньше, чем дойдёт отказ
@@ -147,6 +213,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError
         except (ValueError, RecursionError):
             return self.answer(400)
+        if self.path == "/work":
+            return self.answer(200, json.dumps(work(machine, data), ensure_ascii=False).encode())
         try:
             con = C.db()
             try:
@@ -158,10 +226,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(500)
         self.answer(200)
 
-    def answer(self, code):
+    def answer(self, code, body=b""):
         self.send_response(code)
-        self.send_header("Content-Length", "0")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *a):
         pass

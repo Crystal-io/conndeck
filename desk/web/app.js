@@ -152,6 +152,73 @@ function agentButtons(a) {
   return t ? [taskButtons(t), el('span', { class: 'small soft' }, 'Кнопки управляют задачей ' + a.task)] : null;
 }
 
+// ---- запуск и остановка агентов: здесь или на другой машине
+const MODES = { auto: ['Работает сам, с проверкой', 'Агент работает сам, а Claude проверяет его действия и останавливает те, что считает опасными. Проверка не гарантия: важное держите в git.'],
+  acceptEdits: ['Правит файлы, о командах спрашивает', 'Файлы правит сам. Перед командой остановится и будет ждать ответа на том компьютере, где запущен.'],
+  plan: ['Только план, без правок', 'Прочитает проект и предложит план. Файлы не изменит.'] };
+const MODELS = { '': 'Как в настройках Claude', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku', fable: 'Fable' };
+const option = (value, text, off) => el('option', { value, disabled: off }, text);
+const place = () => data.places.find(p => p.name === $('#lplace').value);
+function fill(select, items, want) {
+  select.replaceChildren(...items);
+  if (items.some(o => o.value === want && !o.disabled)) select.value = want;
+}
+function launchPlace(project) {
+  const p = place();
+  fill($('#lproject'), p.projects.map(x => option(x, x)), project || $('#lproject').value);
+  fill($('#lmode'), p.modes.map(m => option(m, MODES[m][0])), $('#lmode').value || 'auto');
+  launchHint();
+}
+function launchHint() {
+  const l = data.limits, tight = l && data.alerts.some(a => a.id === 'five_hour' || a.id === 'week');
+  $('#lhint').textContent = [(MODES[$('#lmode').value] || [])[1], place().projects.length ? '' : 'На этом компьютере нет папок проектов.', tight ? `Лимит почти исчерпан: 5 часов ${l.five_hour}%, неделя ${l.week}%.` : ''].filter(Boolean).join(' ');
+}
+function openLaunch(project) {
+  const d = $('#launch');
+  if (d.open || !data.places) return;
+  const ready = data.places.filter(p => !p.problem), has = ready.find(p => project && p.projects.includes(project)) || ready.find(p => !p.machine) || ready[0];
+  fill($('#lplace'), data.places.map(p => option(p.name, p.name + (p.problem ? `: ${p.problem}` : ''), !!p.problem)), has && has.name);
+  if (!has) return say('Запустить агента пока негде: ' + data.places.map(p => `${p.name}: ${p.problem}`).join('; '), true);
+  fill($('#lmodel'), Object.entries(MODELS).map(([k, v]) => option(k, v)), '');
+  $('#lerror').hidden = true;
+  launchPlace(project);
+  d.showModal();
+  $('#lprompt').focus();
+}
+async function order(action, target) {
+  try {
+    const r = await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Desk-Token': data.token }, body: JSON.stringify({ action, target: JSON.stringify(target) }) });
+    return (await r.json()).error;
+  } catch { return 'Нет связи с пультом'; }
+}
+async function launchGo(e) {
+  e.preventDefault();
+  const go = $('#lgo'), p = place(), project = $('#lproject').value;
+  if (go.disabled) return;
+  const fail = text => { $('#lerror').textContent = text; $('#lerror').hidden = !text; };
+  if (!project) return fail('Выберите проект');
+  if (!$('#lprompt').value.trim()) { fail('Напишите задание'); return $('#lprompt').focus(); }
+  go.disabled = true; go.textContent = 'Запускаю…'; fail('');
+  const error = await order('start', { machine: p.machine, project, prompt: $('#lprompt').value, model: $('#lmodel').value, mode: $('#lmode').value });
+  go.disabled = false; go.textContent = 'Запустить';
+  if (error) { fail('Не получилось: ' + error); return load(); }
+  $('#lprompt').value = '';
+  $('#launch').close();
+  say(`Агент запущен: ${p.name}, ${project}`);
+  // первое состояние агента появляется через несколько секунд
+  await load(); setTimeout(load, 4000);
+}
+const newAgent = project => el('button', { class: 'act solid', type: 'button', onclick: () => openLaunch(project) }, 'Новый агент');
+const titled = (left, project) => el('div', { class: 'titled' }, el('div', {}, left), newAgent(project));
+const JOB = { done: 'Закончил', failed: 'Не справился', blocked: 'Ждёт вас' };
+const sessionState = s => s.status === 'idle' && s.job === 'failed' ? status('error', JOB.failed) : s.status === 'idle' && s.job === 'done' ? status('ok', JOB.done) : status(s.status);
+function sessionButtons(s) {
+  if (s.machine && !s.stop) return el('span', { class: 'small soft' }, 'Только просмотр');
+  const ask = `Остановить сессию «${s.name}»${s.machine ? ` на ${s.machine}` : ''} вместе с её субагентами?${s.status === 'idle' ? '' : ' Она сейчас работает, незаконченный шаг оборвётся.'} Разговор сохранится, его можно продолжить.`, done = `«${s.name}»: остановлено`;
+  return el('div', { class: 'acts' }, s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : s.job && !s.machine ? button('Открыть', 'attach', s.session, 'Открываю окно терминала с агентом') : null,
+    s.machine ? button('Остановить', 'end', JSON.stringify({ machine: s.machine, session: s.session, name: s.name }), done, ask, 'danger') : button('Остановить', 'kill', s.key, done, ask, 'danger'));
+}
+
 // ---- общие кирпичи
 const table = (heads, rows) => el('div', { class: 'card table' }, el('table', {}, el('thead', {}, el('tr', {}, heads.map(h => el('th', { class: h[0] === '>' ? 'n' : null, scope: 'col' }, h.replace('>', ''))))), el('tbody', {}, rows)));
 const head = (title, ...right) => el('div', { class: 'head' }, el('h2', {}, title), right);
@@ -220,7 +287,7 @@ function crew(list) {
   return el('ul', { class: 'card crew' }, list.map(s => {
     const subs = data.subagents.filter(x => x.session === s.session && x.status === 'running');
     return el('li', {}, el('div', { class: 'who' }, el('span', { class: 'dot ' + (s.status === 'idle' ? '' : s.status), role: 'img', 'aria-label': STATUS[s.status][0] }), el('b', {}, s.name), el('a', { class: 'small', href: link(s.project) }, s.project), onMachine(s),
-      el('span', { class: 'end small soft' }, s.status === 'waiting' ? 'ждёт вас' : s.status === 'idle' ? 'свободна' : 'работает', s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : null)),
+      el('span', { class: 'end small soft' }, s.status === 'waiting' ? 'ждёт вас' : s.status === 'idle' ? (JOB[s.job] || 'свободна').toLowerCase() : 'работает', s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : null)),
       subs.length ? el('ul', { class: 'kids' }, subs.map(x => el('li', {}, el('span', { class: 'type' }, x.type || 'субагент'), el('span', {}, x.task || 'без описания'), el('span', { class: 'n' }, since(x.started))))) : null);
   }));
 }
@@ -287,7 +354,7 @@ function home() {
   const d = data, now = running();
   const board = [...d.sessions].sort((a, b) => ['waiting', 'running', 'idle'].indexOf(a.status) - ['waiting', 'running', 'idle'].indexOf(b.status));
   return [
-    el('div', {}, el('h1', {}, headline()), el('p', { class: 'quiet' }, now.sessions.length ? `Сейчас на борту: сессий ${now.sessions.length}, субагентов ${now.subs.length}.` : 'Сессии Claude сейчас не работают.')),
+    titled([el('h1', {}, headline()), el('p', { class: 'quiet' }, now.sessions.length ? `Сейчас на борту: сессий ${now.sessions.length}, субагентов ${now.subs.length}.` : 'Сессии Claude сейчас не работают.')]),
     attention(), stats(), machinesBlock(),
     el('div', { class: 'split' }, el('section', {}, head('Сейчас на борту'), crew(board)), el('section', {}, head('Дальше по расписанию'), queue())),
     projectsBlock(),
@@ -320,9 +387,8 @@ function sessionRows(list, showProject) {
   return table(['Сессия', ...(showProject ? ['Проект'] : []), 'Состояние', 'Субагенты сейчас', 'Открыта с', 'Управление'], list.map(s => {
     const subs = data.subagents.filter(x => x.session === s.session && x.status === 'running');
     return el('tr', {}, el('td', { class: 'wide' }, el('b', {}, s.name), onMachine(s), s.role ? el('span', { class: 'small soft' }, 'Роль: ' + s.role) : null), showProject ? el('td', {}, el('a', { href: link(s.project) }, s.project)) : null,
-      el('td', {}, status(s.status)), el('td', { class: 'wide' }, subs.length ? subs.map(x => el('span', { class: 'small' }, `${x.type || 'субагент'}: ${x.task || 'без описания'}`)) : '—'), el('td', { class: 'keep' }, when(s.started)),
-      el('td', {}, s.machine ? el('span', { class: 'small soft' }, 'Только просмотр') : el('div', { class: 'acts' }, s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : null,
-        button('Остановить', 'kill', s.key, `«${s.name}»: остановлено`, `Остановить сессию «${s.name}» вместе с её субагентами?${s.status === 'idle' ? '' : ' Она сейчас работает, незаконченный шаг оборвётся.'} Разговор сохранится, его можно продолжить.`, 'danger'))));
+      el('td', {}, sessionState(s), s.detail ? el('span', { class: 'small soft note' }, s.detail) : null), el('td', { class: 'wide' }, subs.length ? subs.map(x => el('span', { class: 'small' }, `${x.type || 'субагент'}: ${x.task || 'без описания'}`)) : '—'), el('td', { class: 'keep' }, when(s.started)),
+      el('td', {}, sessionButtons(s)));
   }));
 }
 function subRows(list, showProject) {
@@ -358,7 +424,7 @@ function processRows() {
       el('td', {}, keys.length ? button(n > 1 ? 'Остановить все' : 'Остановить', 'kill', keys, `${name}: остановлено`, `Остановить ${name}${n > 1 ? `, процессов: ${n}` : ''}? Незаконченная работа оборвётся.`, 'danger') : el('span', { class: 'small soft' }, g.machine ? 'Только просмотр' : 'Это сам пульт')));
   }));
 }
-const ACTIONS = { run: 'Запуск', stop: 'Остановка', pause: 'Пауза', resume: 'Возобновление', kill: 'Остановка процесса' };
+const ACTIONS = { run: 'Запуск', stop: 'Остановка', pause: 'Пауза', resume: 'Возобновление', kill: 'Остановка процесса', start: 'Запуск агента', end: 'Остановка сессии', attach: 'Открытие агента' };
 function workPage() {
   const d = data;
   const tabs = [
@@ -370,7 +436,7 @@ function workPage() {
     ['log', 'Журнал', d.log.length, () => [d.log.length ? table(['Когда', 'Действие', 'С чем', 'Итог'], d.log.map(x => el('tr', {}, el('td', { class: 'keep' }, when(x.at)), el('td', {}, ACTIONS[x.action] || x.action), el('td', {}, x.action === 'kill' ? 'процесс ' + x.target.split(':')[0] : x.target), el('td', { class: 'note' }, x.ok ? 'Выполнено' : x.note)))) : el('p', { class: 'card empty' }, 'С пульта ещё ничего не запускали и не останавливали.')]],
   ];
   const current = tabs.find(t => t[0] === pick.work) || tabs[0];
-  return [el('h1', {}, 'Процессы'), el('p', { class: 'quiet' }, 'Всё, что работает или запускается само.'),
+  return [titled([el('h1', {}, 'Процессы'), el('p', { class: 'quiet' }, 'Всё, что работает или запускается само.')]),
     el('div', { class: 'tabs', role: 'tablist' }, tabs.map(([key, text, count]) => el('button', { type: 'button', role: 'tab', 'aria-selected': String(key === current[0]), onclick: () => { pick.work = key; draw(); } }, text, count != null ? el('span', { class: 'count' }, String(count)) : null))),
     el('div', { role: 'tabpanel' }, current[3]())];
 }
@@ -440,7 +506,7 @@ function project(name) {
   const skills = b.skills.filter(s => s.projects.includes(name) || s.used.includes(name)), models = b.models.filter(m => m.projects.includes(name));
   const plain = list => el('div', { class: 'card tile' }, tags(list, x => el('span', {}, x)));
   return [
-    el('div', {}, el('h1', {}, name), el('p', { class: 'quiet' }, p.does || '')),
+    titled([el('h1', {}, name), el('p', { class: 'quiet' }, p.does || '')], name),
     attention(name),
     facts([['Папка', p.folder], ['Ветка git', p.git && p.git.branch], ['Последний коммит', p.git && p.git.at && `${when(p.git.at)}: ${p.git.text}`], ['Не сохранено файлов', p.git && p.git.dirty], ['Расход за 7 дней', '≈ ' + usd(p.usd_agents + p.usd_other)]]),
     p.pult ? el('p', { class: 'soft' }, 'Этапами и тикетами этого проекта управляет пульт AI-SDLC: откройте Пульт.cmd в папке AI-SDLC-AB\\V1\\pult.') : null,
@@ -546,6 +612,7 @@ function commands() {
     ...data.sessions.filter(s => s.open).map(s => ({ text: 'Открыть сессию: ' + s.name, kind: 'Команда', words: s.project, pic: 'work', run: () => { location.href = s.open; } })),
     ...(data.book.skills || []).map(s => ({ text: s.name, kind: 'Скилл', words: s.does, pic: 'skills', run: toList('#/skills', 'skills', 'all', s.name) })),
     ...(data.book.models || []).map(m => ({ text: m.name, kind: 'Модель', words: m.does, pic: 'models', run: toList('#/models', 'models', 'all', m.name) })),
+    { text: 'Новый агент', kind: 'Команда', words: 'запустить claude задание ноутбук', pic: 'work', run: () => openLaunch() },
     { text: 'Сменить тему', kind: 'Команда', words: 'тёмная светлая', pic: 'sun', run: nextTheme },
   ];
 }
@@ -573,7 +640,7 @@ function runCommand(i) {
   c.run();
 }
 function openPalette() {
-  if (!data || !data.book || $('#ask').open) return;
+  if (!data || !data.book || $('#ask').open || $('#launch').open) return;
   $('#pq').value = '';
   $('#palette').showModal();
   listCommands();
@@ -646,7 +713,7 @@ function enter() {
 addEventListener('hashchange', () => { find = ''; if ($('#find')) $('#find').value = ''; menu(false); enter(); draw(); if (onProcesses()) loadProcesses(); scrollTo(0, 0); $('#main').focus({ preventScroll: true }); });
 addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') { e.preventDefault(); $('#palette').open ? $('#palette').close() : openPalette(); }
-  else if (e.key === '/' && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) && !$('dialog[open]')) { e.preventDefault(); $('#find') ? $('#find').focus() : openPalette(); }
+  else if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && !$('dialog[open]')) { e.preventDefault(); $('#find') ? $('#find').focus() : openPalette(); }
   else if (e.key === 'Escape') menu(false);
 });
 $('#pq').addEventListener('input', listCommands);
@@ -657,6 +724,10 @@ $('#pq').addEventListener('keydown', e => {
 $('#palette').addEventListener('click', e => { if (e.target === $('#palette')) $('#palette').close(); });
 $('#jump').append(icon('search'), el('span', {}, 'Поиск и команды'), el('kbd', {}, 'Ctrl K'));
 $('#jump').addEventListener('click', openPalette);
+$('#lform').addEventListener('submit', launchGo);
+$('#lcancel').addEventListener('click', () => $('#launch').close());
+$('#lplace').addEventListener('change', () => launchPlace());
+$('#lmode').addEventListener('change', launchHint);
 $('#menu').append(icon('menu'));
 $('#menu').addEventListener('click', () => menu(!document.body.classList.contains('nav-open')));
 $('#scrim').addEventListener('click', () => menu(false));

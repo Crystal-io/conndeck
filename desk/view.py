@@ -2,11 +2,11 @@
 import collections, datetime as dt, json, os, pathlib, re
 
 import collect as C
-import autostart, control, fleet
+import autostart, control, fleet, hub, launch
 
 PRICES = json.loads((C.ROOT / "desk" / "prices.json").read_text(encoding="utf-8"))
 STALE_DAYS = 14     # старый сбой ручного агента больше не считаем поломкой
-ONLINE = 120        # секунд: дольше без посылки, и машина считается отключённой
+ONLINE = hub.ONLINE
 HERE = "Этот компьютер"
 RUNS_SHOWN = 100
 WIN_OK = {0, 267009, 267011}  # успешно, выполняется, ещё не запускалась
@@ -326,18 +326,20 @@ def state():
     opened = []
     for x in control.sessions():
         s = sessions.get(x["session"])
+        done, detail = launch.job_state(x["job"]) if x["job"] else (None, None)
         opened.append({"key": x["key"], "session": x["session"], "name": x["name"] or "Без названия", "role": x["role"], "project": projects.of(x["cwd"]),
                        "status": {"busy": "running", "waiting": "waiting"}.get(x["status"], "idle"), "started": C.iso(dt.datetime.fromtimestamp(x["started"] / 1000, dt.timezone.utc)) if x["started"] else None,
                        "last": s["last"] if s else None, "app": x["from"] == "claude-desktop", "agent": x["session"] in agent_of,
-                       "open": "claude://claude.ai/epitaxy/" + x["host"] if x["host"] else None})
+                       "open": "claude://claude.ai/epitaxy/" + x["host"] if x["host"] else None,
+                       "job": done or ("working" if x["job"] else None), "detail": detail if done in ("done", "failed", "blocked") else None})
     here = {x["session"] for x in opened}
     for m in others:
         for o in m["now"]["open"] if m["online"] else []:
-            if o["session"] not in here:  # кнопок у чужой сессии нет: только просмотр
+            if o["session"] not in here:  # остановить чужую сессию можно, если машина это разрешила
                 s = sessions.get(o["session"])
                 opened.append({"key": None, "session": o["session"], "name": o["name"] or "Без названия", "role": o["role"], "project": o["project"], "machine": m["name"],
                                "status": {"busy": "running", "waiting": "waiting"}.get(o["status"], "idle"), "started": o["started"],
-                               "last": s["last"] if s else None, "app": False, "agent": False, "open": None})
+                               "last": s["last"] if s else None, "app": False, "agent": False, "open": None, "job": o.get("job"), "stop": bool((m["now"].get("control") or {}).get("stop"))})
         for t in m["now"]["tasks"]:
             st, note, todo = task_status(t, now) if m["online"] else ("lost", "Машина не на связи", None)
             autos.append({"name": t["name"], "project": t["project"], "does": "Задача планировщика Windows", "machine": m["name"], "status": st, "note": note, "hint": todo,
@@ -397,6 +399,12 @@ def state():
     for m in others:
         park.append({"name": m["name"], "online": m["online"], "seen": m["seen"], "skew": m["skew"], "version": m["now"]["version"],
                      "sessions": len(m["now"]["open"]), "usd_week": round(machine_week[m["name"]], 4)})
-    return {"alerts": alerts(cfg, limits, hour_usd, agents, now), "machines": park, "collected": meta.get("collected"), "problems": problems, "limits": limits, "limit_marks": cfg.get("alerts", {}), "prices_checked": PRICES["checked"],
+    # где можно запустить агента
+    places = [{"machine": None, "name": HERE, "projects": sorted(launch.folders(), key=str.lower), "modes": launch.MODES, "problem": None if launch.claude_exe() else launch.INSTALL}]
+    for m in others:
+        c = m["now"].get("control")
+        why = "нет связи" if not m["online"] else "только просмотр" if not c or not c["start"] else c["problem"]
+        places.append({"machine": m["name"], "name": m["name"], "projects": sorted(c["projects"], key=str.lower) if c else [], "modes": c["modes"] if c else [], "problem": why})
+    return {"alerts": alerts(cfg, limits, hour_usd, agents, now), "machines": park, "places": places, "collected": meta.get("collected"), "problems": problems, "limits": limits, "limit_marks": cfg.get("alerts", {}), "prices_checked": PRICES["checked"],
             "projects": out, "agents": agents, "automations": autos, "unlisted": unlisted,
             "sessions": opened, "subagents": subs, "daily": [[d, round(v, 2)] for d, v in daily.items()], "book": book, "log": log, "ready": bool(base)}

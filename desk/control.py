@@ -1,11 +1,14 @@
-"""Управление: задачи планировщика Windows и процессы. Всё, что страница умеет менять, находится здесь.
+"""Управление: задачи планировщика Windows, процессы и агенты. Всё, что страница умеет менять, находится здесь.
 
 Имя задачи принимается, только если она внесена в agents.json. Процесс определяется номером
 вместе со временем рождения и должен быть в свежем списке, поэтому чужой процесс не остановить.
+Команды для других машин уходят в очередь hub.py: машина забирает их сама и проверяет ещё раз.
 """
 import json, os, pathlib, re, subprocess, threading, time
 
 import collect as C
+import hub, launch
+from launch import Refused
 
 HIDDEN = 0x08000000
 VERBS = {
@@ -15,10 +18,6 @@ VERBS = {
     "resume": "Enable-ScheduledTask -TaskName $t | Out-Null",
 }
 lock = threading.Lock()
-
-
-class Refused(Exception):
-    pass
 
 
 def powershell(script, **env):
@@ -113,13 +112,15 @@ def sessions():
         when = C.born(o["pid"])
         if when and str(o.get("procStart") or when) == when:
             out.append({"key": f"{o['pid']}:{when}", "session": o["sessionId"], "host": o.get("hostSessionId"), "cwd": o.get("cwd"), "name": o.get("name"), "role": o.get("agent"),
-                        "status": o.get("status"), "waiting": o.get("waitingFor"), "started": o.get("startedAt"), "from": o.get("entrypoint")})
+                        "status": o.get("status"), "waiting": o.get("waitingFor"), "started": o.get("startedAt"), "from": o.get("entrypoint"), "job": o.get("jobId")})
     return out
 
 
 def kill(key):
-    known = {s["key"] for s in sessions()} | {p["key"] for p in processes() if not p["self"]}
-    if key not in known:
+    mine = {s["key"]: s for s in sessions()}
+    if key in mine and mine[key]["job"]:
+        return launch.stop(mine[key]["job"])
+    if key not in mine and key not in {p["key"] for p in processes() if not p["self"]}:
         raise Refused("Этого процесса уже нет, обновите страницу")
     pid, when = key.split(":")
     if C.born(pid) != when:
@@ -128,6 +129,47 @@ def kill(key):
     _seen["at"] = 0
     if r.returncode and C.born(pid) == when and C.alive(pid):
         raise Refused("Windows не дала остановить процесс")
+
+
+# ------------------------------------------------------------------ агенты
+
+def end(session):
+    """Останавливает сессию по её номеру: так просит главный ПК, чужих номеров процессов он не знает."""
+    x = next((s for s in sessions() if s["session"] == session), None)
+    if not x:
+        raise Refused("Эта сессия уже закрыта")
+    kill(x["key"])
+
+
+def attach(session):
+    x = next((s for s in sessions() if s["session"] == session and s["job"]), None)
+    if not x:
+        raise Refused("Этот агент уже закрыт")
+    launch.attach(x["job"])
+
+
+AGENT = {"start": launch.start, "end": lambda x: end(x.get("session"))}
+
+
+def agent(action, text):
+    """Запуск или остановка агента здесь или на другой машине. Возвращает подпись для журнала, само задание в неё не входит."""
+    try:
+        x = json.loads(text)
+        machine, label = x.get("machine"), str(x.get("project" if action == "start" else "name") or "")[:120]
+    except (ValueError, AttributeError):
+        raise Refused("Непонятная команда") from None
+    label = f"{machine or 'этот компьютер'}: {label}"
+    try:
+        if machine:
+            fields = ("project", "prompt", "model", "mode") if action == "start" else ("session",)
+            error = hub.order(str(machine), {"action": action, **{k: x.get(k) for k in fields}})
+            if error:
+                raise Refused(error)
+        else:
+            AGENT[action](x)
+    except Refused as e:
+        return label, str(e)
+    return label, None
 
 
 # ------------------------------------------------------------------ вход
@@ -140,12 +182,18 @@ def act(action, target):
             task(action, target)
         elif action == "kill":
             kill(target)
+        elif action in AGENT:
+            target, error = agent(action, target)
+        elif action == "attach":
+            attach(target)
         else:
             raise Refused("Неизвестное действие")
     except Refused as e:
         error = str(e)
     except (OSError, subprocess.TimeoutExpired) as e:
         error = f"{type(e).__name__}: {e}"
+        if action in AGENT:
+            target, error = "агент", "Claude не ответил вовремя. Посмотрите в списке сессий, запустился ли агент" if isinstance(e, subprocess.TimeoutExpired) else error
     con = C.db()
     con.execute("INSERT INTO actions VALUES(?,?,?,?,?)", (C.iso(C.utcnow()), action, target[:200], error is None, error))
     con.commit()

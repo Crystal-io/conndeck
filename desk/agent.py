@@ -1,20 +1,27 @@
-"""Сборщик на другой машине: читает то же, что пульт, и отправляет на главный ПК. Ничего там не принимает.
+"""Сборщик на другой машине: читает то же, что пульт, и отправляет на главный ПК.
 
 Настройка в data/agent.json (создаёт desk/newkey.py на главном ПК):
   {"hub": "http://100.x.y.z:8791", "key": "...", "project_roots": ["D:\\\\Projects"]}
 Тексты переписки, начало первого сообщения и полные пути не отправляются.
 
+Команды с главного ПК по умолчанию не принимаются. Разрешает их только эта машина, поле control в data/agent.json:
+  true                                     запуск агентов в папках project_roots и остановка сессий Claude
+  {"start": true, "stop": false, "modes": ["plan"]}   точнее: что можно и в каких режимах
+Портов сборщик не открывает: он сам спрашивает главный ПК, нет ли команд, и каждую проверяет по своим правилам.
+
   python -X utf8 desk/agent.py             работать постоянно
+  python -X utf8 desk/agent.py --setup     спросить про управление, проверить Claude и перезапустить сборщик
   python -X utf8 desk/agent.py --once      один проход
   python -X utf8 desk/agent.py --resend    отправить всё заново, например после замены базы на главном ПК
 """
-import hashlib, ipaddress, json, os, pathlib, re, socket, sys, time, traceback, urllib.error, urllib.parse, urllib.request
+import hashlib, ipaddress, json, os, pathlib, re, socket, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import collect as C
-import control, view
+import control, launch, view
 
 EVERY, SLOW_EVERY, BATCH = 30, 300, 500
+ASK_EVERY = 3  # секунд между вопросами «есть ли команды»
 LOCK_PORT = 8792  # занятый порт на этой машине означает, что сборщик уже работает
 TAILSCALE = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 SECRET = re.compile(r"sk-[\w-]{10,}|gh[pousr]_\w{20,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|(?i:bearer|token|key|password|secret)(\s*[=:]\s*|\s+)\S{8,}|[\w+-]{40,}")
@@ -57,6 +64,63 @@ def use(cfg):
     return own
 
 
+def rules(cfg):
+    """Что эта машина разрешает главному ПК; None: ничего, только просмотр."""
+    x = cfg.get("control")
+    if cfg.get("allow_plain"):  # команды только по шифрованной связи
+        return None
+    if x is True:
+        return {"start": True, "stop": True, "modes": list(launch.MODES)}
+    if not isinstance(x, dict):
+        return None
+    modes = x.get("modes", list(launch.MODES))
+    return {"start": x.get("start") is True, "stop": x.get("stop") is True, "modes": [m for m in launch.MODES if isinstance(modes, list) and m in modes]}
+
+
+def carry_out(x, allowed):
+    """Одна команда с главного ПК. Возвращает текст ошибки или None. Главному ПК на слово не верим: всё проверяем здесь."""
+    try:
+        action = x.get("action")
+        if action == "start" and allowed["start"]:
+            if x.get("mode") not in allowed["modes"]:
+                raise launch.Refused("Этот режим прав на машине не разрешён")
+            launch.start(x)
+        elif action == "end" and allowed["stop"]:
+            control.end(x.get("session"))
+        else:
+            raise launch.Refused("Эта машина такую команду не принимает")
+    except launch.Refused as e:
+        return clean(str(e))
+    except subprocess.TimeoutExpired:
+        return "Claude не ответил вовремя. Посмотрите в списке сессий, выполнена ли команда"
+    except Exception as e:
+        traceback.print_exc()
+        return clean(f"{type(e).__name__}: {e}")
+    return None
+
+
+def obey(cfg, allowed, wake):
+    """Спрашивает команды и выполняет по одной. Про потерю связи пишет основной цикл."""
+    done = []
+    while True:
+        try:
+            orders = post(cfg, {"done": done}, "/work").get("orders", [])
+            done = []
+            for x in orders:
+                error = carry_out(x, allowed)
+                print(C.iso(C.utcnow()), "команда", str(x.get("action"))[:20], str(x.get("project") or x.get("session"))[:80] + ":", error or "выполнено", flush=True)
+                done.append({"id": x.get("id"), "error": error})
+            if done:
+                wake.set()  # на пульте новое видно сразу, а не через полминуты
+                continue
+        except RuntimeError:
+            time.sleep(10)
+        except Exception:
+            traceback.print_exc()
+            time.sleep(60)
+        time.sleep(ASK_EVERY)
+
+
 def rows_to_send(con, own):
     projects = view.Projects(own)
     yield from (("sessions", s["id"], {"id": s["id"], "project": projects.of(s["cwd"]), "error": clean(s["error"]),
@@ -70,7 +134,7 @@ def rows_to_send(con, own):
             yield table, row["id"], row
 
 
-def snapshot(con, own):
+def snapshot(con, own, allowed=None):
     projects, roots = view.Projects(own), own["project_roots"]
     version = {o.get("sessionId"): o.get("version") for o in C.open_sessions()}
     opened = control.sessions()
@@ -83,13 +147,14 @@ def snapshot(con, own):
 
     return {
         "open": [{"session": o["session"], "name": clean(o["name"]), "role": o["role"], "project": projects.of(o["cwd"]),
-                  "status": o["status"], "waiting": o["waiting"], "started": ms(o["started"])} for o in opened],
+                  "status": o["status"], "job": (launch.job_state(o["job"])[0] or "working") if o["job"] else None, "waiting": o["waiting"], "started": ms(o["started"])} for o in opened],
         "programs": [{"project": projects.of(os.path.dirname(p["script"])), "script": relative(p["script"]), "started": p["started"], "mb": p["mb"], "ports": p["ports"]}
                      for p in control.processes() if not p["self"]],
         "tasks": [{"name": t["name"], "project": projects.of(folder), "state": t["state"], "result": t["result"], "last": t["last"], "next": t["next"]}
                   for t, folder in tasks if folder],
         "limits": C.plan_limits(),
         "version": max((v for v in version.values() if v), default=None),
+        "control": {**allowed, "projects": sorted(launch.folders()), "problem": launch.problem()} if allowed else None,
     }
 
 
@@ -104,19 +169,20 @@ def _folder(action, roots):
     return None
 
 
-def post(cfg, body):
-    q = urllib.request.Request(cfg["hub"].rstrip("/") + "/ingest", json.dumps(body, ensure_ascii=False).encode(),
+def post(cfg, body, path="/ingest"):
+    q = urllib.request.Request(cfg["hub"].rstrip("/") + path, json.dumps(body, ensure_ascii=False).encode(),
                                {"Authorization": "Bearer " + cfg["key"], "Content-Type": "application/json"})
     try:
-        with OPENER.open(q, timeout=60):
-            pass
+        with OPENER.open(q, timeout=60) as r:
+            answer = json.loads(r.read(2**20) or b"{}")
+            return answer if isinstance(answer, dict) else {}
     except urllib.error.HTTPError as e:
         raise RuntimeError({401: "ключ не подошёл"}.get(e.code, f"главный ПК ответил кодом {e.code}")) from None
     except OSError as e:
         raise RuntimeError(f"нет связи с главным ПК ({getattr(e, 'reason', e)})") from None
 
 
-def cycle(cfg, own, slow):
+def cycle(cfg, own, slow, allowed=None):
     """Читает новое и отправляет изменившееся. Неотправленное уйдёт в следующий раз."""
     con = C.db()
     try:
@@ -130,7 +196,7 @@ def cycle(cfg, own, slow):
             mark = hashlib.sha1(json.dumps(row, sort_keys=True).encode()).hexdigest()
             if sent.get((kind, key)) != mark:
                 todo.append((kind, key, mark, row))
-        now = snapshot(con, own)
+        now = snapshot(con, own, allowed)
         for i in range(0, max(len(todo), 1), BATCH):  # пустая посылка тоже нужна: по ней видно, что машина на связи
             part = todo[i:i + BATCH]
             rows = {}
@@ -144,6 +210,35 @@ def cycle(cfg, own, slow):
         con.close()
 
 
+def setup(path, cfg):
+    """Запускает человек на этой машине: update.cmd. С главного ПК включить управление нельзя."""
+    now = rules(cfg)
+    print("\nСейчас главный ПК может:", "запускать и останавливать агентов" if now and now["start"] else "только смотреть")
+    print("Разрешить запускать агентов Claude в папках", ", ".join(cfg.get("project_roots", [])), "и останавливать сессии?")
+    said = input("Введите да или нет и нажмите Enter: ").strip().lower()
+    if said in ("да", "д", "yes", "y"):
+        if not (now and now["start"] and now["stop"]):  # уже настроенные вручную ограничения не расширяем
+            cfg["control"] = True
+    elif said in ("нет", "н", "no", "n"):
+        cfg["control"] = False
+    else:
+        print("Ответ не понят, оставляю как было.")
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        control.powershell("$ErrorActionPreference='Stop'; Stop-ScheduledTask ConnDeck-Agent; Start-Sleep 2; Start-ScheduledTask ConnDeck-Agent")
+        print("Сборщик перезапущен.")
+    except launch.Refused:
+        return print("Ответ записан, но сборщик не перезапущен. Включите его:  python -X utf8 desk\\autostart.py agent\nи перезагрузите компьютер.")
+    allowed = rules(cfg)
+    if allowed and allowed["start"]:
+        bad = launch.problem()
+        print("ГОТОВО. Агентов можно запускать с пульта." if not bad else f"\nОСТАЛОСЬ ОДНО: {bad}")
+        if bad == launch.INSTALL:
+            print("Установите его командой в PowerShell:  irm https://claude.ai/install.ps1 | iex\nЗатем войдите:  claude auth login")
+    else:
+        print("ГОТОВО. Пульт только показывает эту машину.")
+
+
 def main():
     if sys.stdout is None:
         (C.ROOT / "data").mkdir(exist_ok=True)
@@ -155,7 +250,9 @@ def main():
     if not safe_address(cfg["hub"], cfg.get("allow_plain")):
         sys.exit("Адрес главного ПК без шифрования вне Tailscale: " + cfg["hub"])
     C.DB = pathlib.Path(os.environ.get("DESK_DB") or C.ROOT / "data" / "agent.db")
-    own = use(cfg)
+    own, allowed, wake = use(cfg), rules(cfg), threading.Event()
+    if "--setup" in sys.argv:
+        return setup(path, cfg)
     lock = socket.socket()
     if "--once" not in sys.argv:
         try:
@@ -167,11 +264,13 @@ def main():
         con.execute("DROP TABLE IF EXISTS sent")
         con.commit()
         con.close()
+    if allowed and "--once" not in sys.argv:
+        threading.Thread(target=obey, args=(cfg, allowed, wake), daemon=True).start()
     last_slow, said = 0, None
     while True:
         try:
             slow = time.time() - last_slow > SLOW_EVERY
-            n, problem = cycle(cfg, own, slow), None
+            n, problem = cycle(cfg, own, slow, allowed), None
             if slow:
                 last_slow = time.time()
         except RuntimeError as e:
@@ -184,7 +283,8 @@ def main():
             said = problem
         if "--once" in sys.argv:
             sys.exit(bool(problem))
-        time.sleep(EVERY)
+        wake.wait(EVERY)
+        wake.clear()
 
 
 if __name__ == "__main__":
