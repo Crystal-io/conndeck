@@ -60,6 +60,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if 0 < size < BODY:
                 self.rfile.read(size)
             return self.answer(403, "application/json", json.dumps({"error": "Страница устарела, обновите её"}, ensure_ascii=False).encode())
+        if self.path == "/api/talk":
+            try:
+                x = json.loads(self.rfile.read(size))
+                assert isinstance(x, dict)
+            except (ValueError, AssertionError):
+                return self.answer(400, "application/json", b'{"error": "bad request"}')
+            return self.reply(lambda: control.talk(x))
         if self.path != "/api/action":
             return self.answer(404, "text/plain", b"")
         try:

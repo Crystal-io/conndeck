@@ -55,6 +55,17 @@
     </div>
   </form>
 </dialog>
+<dialog id="talk" aria-labelledby="tname">
+  <header><div><h2 id="tname"></h2><p class="small soft" id="tinfo"></p></div><button class="act" type="button" id="tclose">Закрыть</button></header>
+  <div id="titems" tabindex="0" aria-label="Разговор с агентом"></div>
+  <div id="task" aria-live="polite" hidden></div>
+  <form id="tform">
+    <label for="ttext" class="small soft" id="tlabel"></label>
+    <textarea id="ttext" rows="3" maxlength="8000"></textarea>
+    <p class="note" id="terror" role="alert" hidden></p>
+    <div class="end"><button class="act" type="button" id="tterm" hidden>Открыть терминал</button><button class="act solid" type="submit" id="tsend">Отправить</button></div>
+  </form>
+</dialog>
 <div id="tip" role="tooltip" hidden></div>
 <div id="say" role="status" hidden></div>
 <noscript>Для этой страницы нужен JavaScript.</noscript>

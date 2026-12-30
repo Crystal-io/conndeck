@@ -154,8 +154,8 @@ function agentButtons(a) {
 
 // ---- запуск и остановка агентов: здесь или на другой машине
 const MODES = { auto: ['Работает сам, с проверкой', 'Агент работает сам, а Claude проверяет его действия и останавливает те, что считает опасными. Проверка не гарантия: важное держите в git.'],
-  acceptEdits: ['Правит файлы, о командах спрашивает', 'Файлы правит сам. Перед командой остановится и будет ждать ответа на том компьютере, где запущен.'],
-  plan: ['Только план, без правок', 'Прочитает проект и предложит план. Файлы не изменит.'] };
+  acceptEdits: ['Правит файлы, о командах спрашивает', 'Файлы правит сам. Перед командой остановится и спросит вас.'],
+  plan: ['Сначала план', 'Прочитает проект и предложит план. Файлы не изменит, пока вы план не утвердите.'] };
 const MODELS = { '': 'Как в настройках Claude', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku', fable: 'Fable' };
 const option = (value, text, off) => el('option', { value, disabled: off }, text);
 const place = () => data.places.find(p => p.name === $('#lplace').value);
@@ -170,8 +170,9 @@ function launchPlace(project) {
   launchHint();
 }
 function launchHint() {
+  const p = place(), quiet = p.machine && !p.talk && $('#lmode').value !== 'auto';
   const l = data.limits, tight = l && data.alerts.some(a => a.id === 'five_hour' || a.id === 'week');
-  $('#lhint').textContent = [(MODES[$('#lmode').value] || [])[1], place().projects.length ? '' : 'На этом компьютере нет папок проектов.', tight ? `Лимит почти исчерпан: 5 часов ${l.five_hour}%, неделя ${l.week}%.` : ''].filter(Boolean).join(' ');
+  $('#lhint').textContent = [(MODES[$('#lmode').value] || [])[1], place().projects.length ? '' : 'На этом компьютере нет папок проектов.', quiet ? `Отвечать агенту придётся на ${p.name}: ответы с пульта там не разрешены.` : '', tight ? `Лимит почти исчерпан: 5 часов ${l.five_hour}%, неделя ${l.week}%.` : ''].filter(Boolean).join(' ');
 }
 function openLaunch(project) {
   const d = $('#launch');
@@ -213,10 +214,96 @@ const titled = (left, project) => el('div', { class: 'titled' }, el('div', {}, l
 const JOB = { done: 'Закончил', failed: 'Не справился', blocked: 'Ждёт вас' };
 const sessionState = s => s.status === 'idle' && s.job === 'failed' ? status('error', JOB.failed) : s.status === 'idle' && s.job === 'done' ? status('ok', JOB.done) : status(s.status);
 function sessionButtons(s) {
-  if (s.machine && !s.stop) return el('span', { class: 'small soft' }, 'Только просмотр');
+  if (s.machine && !s.stop) return talkButton(s) || el('span', { class: 'small soft' }, 'Только просмотр');
   const ask = `Остановить сессию «${s.name}»${s.machine ? ` на ${s.machine}` : ''} вместе с её субагентами?${s.status === 'idle' ? '' : ' Она сейчас работает, незаконченный шаг оборвётся.'} Разговор сохранится, его можно продолжить.`, done = `«${s.name}»: остановлено`;
-  return el('div', { class: 'acts' }, s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : s.job && !s.machine ? button('Открыть', 'attach', s.session, 'Открываю окно терминала с агентом') : null,
+  return el('div', { class: 'acts' }, s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : null, talkButton(s),
     s.machine ? button('Остановить', 'end', JSON.stringify({ machine: s.machine, session: s.session, name: s.name }), done, ask, 'danger') : button('Остановить', 'kill', s.key, done, ask, 'danger'));
+}
+
+// ---- окно агента: разговор, вопросы и ответ. Тексты живут только в этом окне, пока оно открыто
+let talk = null;
+const talkButton = s => s.talk ? el('button', { class: 'act' + (s.status === 'waiting' ? ' solid' : ''), type: 'button', onclick: () => openTalk(s) }, s.status === 'waiting' ? 'Ответить' : 'Прочитать') : null;
+function openTalk(s) {
+  const d = $('#talk');
+  if (d.open) return;
+  talk = { machine: s.machine || null, session: s.session, name: s.name || 'Без названия', project: s.project, seen: '', ask: null };
+  $('#tname').textContent = talk.name;
+  $('#titems').replaceChildren(el('p', { class: 'soft' }, talk.machine ? `Спрашиваю ${talk.machine}…` : 'Читаю разговор…'));
+  $('#task').hidden = true; $('#task').replaceChildren(); $('#ttext').value = ''; $('#terror').hidden = true; $('#tterm').hidden = !!talk.machine;
+  talkState(null);
+  d.showModal();
+  talkLoop(talk);
+}
+async function talkLoop(mine) {
+  while (talk === mine && $('#talk').open) {
+    await talkRead(mine);
+    await new Promise(done => setTimeout(done, document.hidden ? 15000 : 4000));
+  }
+}
+async function talkRead(mine) {
+  let r;
+  try {
+    r = await (await fetch('/api/talk', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Desk-Token': data.token }, body: JSON.stringify({ machine: mine.machine, session: mine.session }) })).json();
+  } catch { r = { error: 'Нет связи с пультом' }; }
+  if (talk !== mine || !$('#talk').open) return;
+  if (r.error) { $('#tinfo').textContent = 'Не прочитано: ' + r.error; return; }
+  talkState(r);
+  const text = JSON.stringify(r.items), box = $('#titems');
+  if (text !== mine.seen) {
+    const bottom = !mine.seen || box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    mine.seen = text;
+    box.replaceChildren(...r.items.length ? r.items.map(i => el('div', { class: i.who === 'step' ? 'step' : 'say ' + i.who }, i.text)) : [el('p', { class: 'soft' }, 'Агент ещё ничего не написал.')]);
+    if (bottom) box.scrollTop = box.scrollHeight;
+  }
+  const ask = r.asks[0] || null;
+  // открытый вопрос не перерисовываем: в нём уже могли выбрать ответ
+  if ((ask && ask.id) !== mine.ask) { mine.ask = ask && ask.id; drawAsk(ask); }
+}
+function talkState(r) {
+  const waiting = r && (r.asks.length || r.status === 'waiting'), busy = r && !waiting && r.status === 'busy', ready = r && !waiting && !busy;
+  const state = !r ? 'открываю' : waiting ? 'ждёт вашего решения' : busy ? 'работает' : { failed: 'не справился', stopped: 'остановлен' }[r.state] || 'закончил, можно продолжить';
+  $('#tinfo').textContent = [talk.machine || 'Этот компьютер', talk.project, state].filter(Boolean).join(' · ');
+  $('#tlabel').textContent = waiting ? (r.asks.length ? 'Если отказываете, здесь можно написать причину' : 'На этот вопрос можно ответить только в терминале на той машине') : busy ? 'Написать можно, когда агент закончит' : 'Продолжить разговор: агент ответит в той же папке и с теми же правами';
+  if (!$('#tsend').dataset.busy) $('#tsend').disabled = !ready;
+}
+async function talkSend(action, extra, good) {
+  const mine = talk, fail = text => { $('#terror').textContent = text; $('#terror').hidden = !text; }, buttons = [$('#tsend'), ...document.querySelectorAll('#task button')];
+  if ($('#tsend').dataset.busy) return;
+  fail(''); $('#tsend').dataset.busy = '1'; buttons.forEach(b => { b.disabled = true; });
+  const error = await order(action, { machine: mine.machine, session: mine.session, name: mine.name, ...extra });
+  delete $('#tsend').dataset.busy; buttons.forEach(b => { b.disabled = false; });
+  if (talk !== mine) return error && say('Не получилось: ' + error, true);
+  if (error) fail('Не получилось: ' + error);
+  else { $('#ttext').value = ''; say(good); if (action === 'decide') { $('#task').hidden = true; } }
+  $('#tsend').disabled = true;  // состояние подскажет следующее чтение
+  await talkRead(mine); load();
+}
+function drawAsk(a) {
+  const box = $('#task');
+  box.hidden = !a;
+  if (!a) return box.replaceChildren();
+  const groups = a.questions.map((q, n) => {
+    const own = el('input', { type: 'text', 'aria-label': 'Свой ответ', placeholder: 'Или свой ответ', maxlength: 2000 });
+    const options = q.options.map(o => [el('input', { type: q.many ? 'checkbox' : 'radio', name: 'q' + n }), o]);
+    return { q, value: () => own.value.trim() || options.filter(([i]) => i.checked).map(([, o]) => o.label).join(', '),
+      view: el('fieldset', {}, el('legend', {}, q.question), options.map(([i, o]) => el('label', {}, i, el('span', {}, el('b', {}, o.label), o.about ? ' ' + o.about : ''))), own) };
+  });
+  const decide = (allow, more, good) => talkSend('decide', { ask: a.id, allow, text: allow ? '' : $('#ttext').value, ...more }, good);
+  const yes = a.questions.length ? 'Ответить' : a.tool === 'ExitPlanMode' ? 'Начинать' : 'Разрешить';
+  const go = () => {
+    const answers = Object.fromEntries(groups.map(g => [g.q.question, g.value()]));
+    if (Object.values(answers).some(v => !v)) { $('#terror').textContent = 'Ответьте на все вопросы агента'; $('#terror').hidden = false; return; }
+    decide(true, { answers }, 'Ответ отправлен агенту');
+  };
+  box.replaceChildren(...[el('h3', {}, a.title), a.text ? el('pre', { tabindex: 0 }, a.text) : null, groups.map(g => g.view),
+    a.whole ? null : el('p', { class: 'small' }, 'Показано не целиком, поэтому разрешить отсюда нельзя. Ответьте в терминале на той машине.'),
+    el('div', { class: 'acts' }, a.whole ? el('button', { class: 'act solid', type: 'button', onclick: go }, yes) : null,
+      a.whole && a.edits ? el('button', { class: 'act', type: 'button', onclick: () => decide(true, { edits: true }, 'Агент правит файлы без вопросов') }, 'Разрешить все правки') : null,
+      el('button', { class: 'act', type: 'button', onclick: () => decide(false, {}, 'Отказ отправлен агенту') }, a.tool === 'ExitPlanMode' ? 'Вернуть с замечанием' : 'Отказать'))].flat().filter(Boolean));
+}
+function recentRows(list) {
+  return table(['Агент', 'Проект', 'Состояние', 'Когда', 'Разговор'], list.map(j => el('tr', {}, el('td', { class: 'wide' }, el('b', {}, j.name || 'Без названия'), onMachine(j)), el('td', {}, el('a', { href: link(j.project) }, j.project)),
+    el('td', {}, j.state === 'failed' ? status('error', JOB.failed) : j.state === 'stopped' ? status('off', 'Остановлен') : status('ok', JOB.done)), el('td', { class: 'keep' }, when(j.at)), el('td', {}, talkButton({ ...j, talk: true })))));
 }
 
 // ---- общие кирпичи
@@ -248,7 +335,7 @@ function attention(project) {
   if (!items.length) return null;
   return el('div', { class: 'attention' }, items.map(a => el('div', { class: 'alert ' + (a.status === 'waiting' ? 'warn' : 'bad') }, status(a.status, a.remote && a.status === 'late' && 'Молчит'),
     el('div', {}, el('p', {}, el('b', {}, a.name), ' ', el('span', { class: 'soft' }, a.project), onMachine(a)), a.hint ? el('p', {}, a.hint) : null, a.note ? el('p', { class: 'small soft' }, a.note) : null),
-    a.open ? el('a', { class: 'act solid', href: a.open }, 'Открыть в Claude') : a.task ? taskButtons(a) : el('span'))));
+    a.talk ? talkButton(a) : a.open ? el('a', { class: 'act solid', href: a.open }, 'Открыть в Claude') : a.task ? taskButtons(a) : el('span'))));
 }
 function headline() {
   const items = problemsOf(), w = items.filter(a => a.status === 'waiting').length, l = items.filter(a => a.status === 'limit').length, b = items.length - w - l, out = [];
@@ -287,7 +374,7 @@ function crew(list) {
   return el('ul', { class: 'card crew' }, list.map(s => {
     const subs = data.subagents.filter(x => x.session === s.session && x.status === 'running');
     return el('li', {}, el('div', { class: 'who' }, el('span', { class: 'dot ' + (s.status === 'idle' ? '' : s.status), role: 'img', 'aria-label': STATUS[s.status][0] }), el('b', {}, s.name), el('a', { class: 'small', href: link(s.project) }, s.project), onMachine(s),
-      el('span', { class: 'end small soft' }, s.status === 'waiting' ? 'ждёт вас' : s.status === 'idle' ? (JOB[s.job] || 'свободна').toLowerCase() : 'работает', s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : null)),
+      el('span', { class: 'end small soft' }, s.status === 'waiting' ? 'ждёт вас' : s.status === 'idle' ? (JOB[s.job] || 'свободна').toLowerCase() : 'работает', s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : talkButton(s))),
       subs.length ? el('ul', { class: 'kids' }, subs.map(x => el('li', {}, el('span', { class: 'type' }, x.type || 'субагент'), el('span', {}, x.task || 'без описания'), el('span', { class: 'n' }, since(x.started))))) : null);
   }));
 }
@@ -424,11 +511,11 @@ function processRows() {
       el('td', {}, keys.length ? button(n > 1 ? 'Остановить все' : 'Остановить', 'kill', keys, `${name}: остановлено`, `Остановить ${name}${n > 1 ? `, процессов: ${n}` : ''}? Незаконченная работа оборвётся.`, 'danger') : el('span', { class: 'small soft' }, g.machine ? 'Только просмотр' : 'Это сам пульт')));
   }));
 }
-const ACTIONS = { run: 'Запуск', stop: 'Остановка', pause: 'Пауза', resume: 'Возобновление', kill: 'Остановка процесса', start: 'Запуск агента', end: 'Остановка сессии', attach: 'Открытие агента' };
+const ACTIONS = { run: 'Запуск', stop: 'Остановка', pause: 'Пауза', resume: 'Возобновление', kill: 'Остановка процесса', start: 'Запуск агента', end: 'Остановка сессии', attach: 'Открытие терминала', reply: 'Ответ агенту', decide: 'Решение по вопросу агента' };
 function workPage() {
   const d = data;
   const tabs = [
-    ['sessions', 'Сессии', d.sessions.length, () => [sessionRows(d.sessions, true)]],
+    ['sessions', 'Сессии', d.sessions.length, () => [sessionRows(d.sessions, true), d.recent.length ? [head('Закончившие агенты за неделю'), recentRows(d.recent)] : null]],
     ['schedule', 'Расписание', d.automations.length, () => [autoRows(d.automations, true),
       d.unlisted.length ? [head('Не внесены в список'), el('p', { class: 'soft' }, 'Запускаются сами, но в agents.json их нет.'), table(['Название', 'Что это'], d.unlisted.map(u => el('tr', {}, el('td', {}, el('b', {}, u.name)), el('td', {}, u.what))))] : null]],
     ['programs', 'Программы', procs ? processGroups().length : null, () => [el('p', { class: 'soft' }, 'Видны программы, запущенные по полному пути из папки проекта.'), processRows()]],
@@ -640,7 +727,7 @@ function runCommand(i) {
   c.run();
 }
 function openPalette() {
-  if (!data || !data.book || $('#ask').open || $('#launch').open) return;
+  if (!data || !data.book || document.querySelector('dialog[open]')) return;
   $('#pq').value = '';
   $('#palette').showModal();
   listCommands();
@@ -724,6 +811,10 @@ $('#pq').addEventListener('keydown', e => {
 $('#palette').addEventListener('click', e => { if (e.target === $('#palette')) $('#palette').close(); });
 $('#jump').append(icon('search'), el('span', {}, 'Поиск и команды'), el('kbd', {}, 'Ctrl K'));
 $('#jump').addEventListener('click', openPalette);
+$('#tform').addEventListener('submit', e => { e.preventDefault(); if (!$('#tsend').disabled) talkSend('reply', { text: $('#ttext').value }, 'Отправлено, агент продолжает'); });
+$('#tclose').addEventListener('click', () => $('#talk').close());
+$('#talk').addEventListener('close', () => { talk = null; $('#titems').replaceChildren(); $('#task').replaceChildren(); });
+$('#tterm').addEventListener('click', () => act('attach', talk.session, 'Открываю терминал с агентом'));
 $('#lform').addEventListener('submit', launchGo);
 $('#lcancel').addEventListener('click', () => $('#launch').close());
 $('#lplace').addEventListener('change', () => launchPlace());

@@ -12,6 +12,7 @@ ConnDeck is a local dashboard for people who run many Claude Code sessions, sche
 - **Models, skills, stack**: what is installed and where it is really used
 - **Other machines**: sessions, spend and tasks reported by your other computers over Tailscale
 - **Start and stop agents**: here or on another computer that has allowed it; view only by default
+- **Read and answer agents**: conversation, questions and permission requests in one window; a separate opt-in on each computer
 - **Alerts**: Windows notifications when an agent waits, fails or spends too fast
 
 You can start, stop and pause your scheduled tasks, and stop Claude sessions and project programs, on the main computer.
@@ -40,7 +41,6 @@ Edit `my/agents.json` and set `project_roots` to the folder with your projects. 
 
 ## Limits
 
-- Questions from an agent on another machine can only be answered on that machine for now.
 - Costs are estimates at API prices, not charges.
 - ConnDeck reads Claude's local files, whose format may change between versions.
 

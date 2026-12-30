@@ -331,7 +331,7 @@ def state():
                        "status": {"busy": "running", "waiting": "waiting"}.get(x["status"], "idle"), "started": C.iso(dt.datetime.fromtimestamp(x["started"] / 1000, dt.timezone.utc)) if x["started"] else None,
                        "last": s["last"] if s else None, "app": x["from"] == "claude-desktop", "agent": x["session"] in agent_of,
                        "open": "claude://claude.ai/epitaxy/" + x["host"] if x["host"] else None,
-                       "job": done or ("working" if x["job"] else None), "detail": detail if done in ("done", "failed", "blocked") else None})
+                       "job": done or ("working" if x["job"] else None), "talk": bool(x["job"]), "detail": detail if done in ("done", "failed", "blocked") else None})
     here = {x["session"] for x in opened}
     for m in others:
         for o in m["now"]["open"] if m["online"] else []:
@@ -339,11 +339,17 @@ def state():
                 s = sessions.get(o["session"])
                 opened.append({"key": None, "session": o["session"], "name": o["name"] or "Без названия", "role": o["role"], "project": o["project"], "machine": m["name"],
                                "status": {"busy": "running", "waiting": "waiting"}.get(o["status"], "idle"), "started": o["started"],
-                               "last": s["last"] if s else None, "app": False, "agent": False, "open": None, "job": o.get("job"), "stop": bool((m["now"].get("control") or {}).get("stop"))})
+                               "last": s["last"] if s else None, "app": False, "agent": False, "open": None, "job": o.get("job"), "stop": bool((m["now"].get("control") or {}).get("stop")),
+                               "talk": bool(o.get("job") and (m["now"].get("control") or {}).get("talk"))})
         for t in m["now"]["tasks"]:
             st, note, todo = task_status(t, now) if m["online"] else ("lost", "Машина не на связи", None)
             autos.append({"name": t["name"], "project": t["project"], "does": "Задача планировщика Windows", "machine": m["name"], "status": st, "note": note, "hint": todo,
                           "last": t["last"], "next": t["next"] if m["online"] and t["state"] != "Disabled" else None, "broken": st in ("error", "late")})
+    # закончившие агенты: процесса уже нет, но разговор можно прочитать и продолжить
+    shown = {x["session"] for x in opened}
+    finished = [{**{k: j[k] for k in ("session", "name", "state", "at")}, "project": projects.of(j["cwd"]), "machine": None} for j in launch.jobs().values()]
+    finished += [{**j, "machine": m["name"]} for m in others if m["online"] for j in m["now"].get("jobs") or []]
+    finished = sorted((j for j in finished if j["session"] not in shown), key=lambda j: j["at"], reverse=True)[:30]
     opened.sort(key=lambda x: (["waiting", "running", "idle"].index(x["status"]), x["project"]))
 
     # ---- каталог: где используется на самом деле, видно по журналам
@@ -400,11 +406,11 @@ def state():
         park.append({"name": m["name"], "online": m["online"], "seen": m["seen"], "skew": m["skew"], "version": m["now"]["version"],
                      "sessions": len(m["now"]["open"]), "usd_week": round(machine_week[m["name"]], 4)})
     # где можно запустить агента
-    places = [{"machine": None, "name": HERE, "projects": sorted(launch.folders(), key=str.lower), "modes": launch.MODES, "problem": None if launch.claude_exe() else launch.INSTALL}]
+    places = [{"machine": None, "name": HERE, "projects": sorted(launch.folders(), key=str.lower), "modes": launch.MODES, "talk": True, "problem": None if launch.claude_exe() else launch.INSTALL}]
     for m in others:
         c = m["now"].get("control")
         why = "нет связи" if not m["online"] else "только просмотр" if not c or not c["start"] else c["problem"]
-        places.append({"machine": m["name"], "name": m["name"], "projects": sorted(c["projects"], key=str.lower) if c else [], "modes": c["modes"] if c else [], "problem": why})
+        places.append({"machine": m["name"], "name": m["name"], "projects": sorted(c["projects"], key=str.lower) if c else [], "modes": c["modes"] if c else [], "talk": bool(c and c.get("talk")), "problem": why})
     return {"alerts": alerts(cfg, limits, hour_usd, agents, now), "machines": park, "places": places, "collected": meta.get("collected"), "problems": problems, "limits": limits, "limit_marks": cfg.get("alerts", {}), "prices_checked": PRICES["checked"],
             "projects": out, "agents": agents, "automations": autos, "unlisted": unlisted,
-            "sessions": opened, "subagents": subs, "daily": [[d, round(v, 2)] for d, v in daily.items()], "book": book, "log": log, "ready": bool(base)}
+            "sessions": opened, "recent": finished, "subagents": subs, "daily": [[d, round(v, 2)] for d, v in daily.items()], "book": book, "log": log, "ready": bool(base)}

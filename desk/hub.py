@@ -72,9 +72,11 @@ def snapshot(s):
                    "last": when(t.get("last")), "next": when(t.get("next"))} for t in records(s.get("tasks"), 300)],
         "limits": {"at": when(limits.get("at")), "five_hour": number(limits.get("five_hour")), "week": number(limits.get("week"))} if when(limits.get("at")) else None,
         "version": text(s.get("version"), 40),
+        "jobs": [{"session": text(j.get("session"), 80), "name": text(j.get("name"), 120), "project": text(j.get("project"), 120) or "Без проекта", "state": text(j.get("state"), 20), "at": when(j.get("at"))}
+                 for j in records(s.get("jobs"), 200) if text(j.get("session"), 80) and when(j.get("at"))],
         # что машина разрешила делать с собой; без этого поля её можно только смотреть
         "control": ctl and {"start": ctl.get("start") is True, "stop": ctl.get("stop") is True, "problem": text(ctl.get("problem"), 200),
-                            "modes": [m for m in launch.MODES if isinstance(ctl.get("modes"), list) and m in ctl["modes"]],
+                            "talk": ctl.get("talk") is True, "modes": [m for m in launch.MODES if isinstance(ctl.get("modes"), list) and m in ctl["modes"]],
                             "projects": [p[:120] for p in (ctl.get("projects") if isinstance(ctl.get("projects"), list) else [])[:300] if isinstance(p, str)]},
     }
 
@@ -140,25 +142,26 @@ def apply(con, machine, data):
 class Order:
     def __init__(self, machine, command):
         self.id, self.machine, self.command = secrets.token_urlsafe(12), machine, command
-        self.taken, self.done, self.error = threading.Event(), threading.Event(), None
+        self.taken, self.done, self.error, self.result = threading.Event(), threading.Event(), None, None
 
 
+RIGHT = {"start": "start", "end": "stop", "reply": "talk", "decide": "talk", "read": "talk"}  # какое разрешение машины нужно команде
 orders, orders_lock = {}, threading.Lock()  # выданные и ждущие команды: {номер: Order}
 
 
 def order(machine, command):
-    """Отдаёт команду машине и ждёт ответа. Возвращает текст ошибки или None."""
+    """Отдаёт команду машине и ждёт ответа. Возвращает (текст ошибки или None, присланное в ответ)."""
     con = C.db()
     try:
         row = con.execute("SELECT seen, snapshot FROM machines WHERE name=?", (machine,)).fetchone()
     finally:
         con.close()
     if not row or machine not in settings().get("machines", {}):
-        return "Такой машины пульт не знает"
+        return "Такой машины пульт не знает", None
     if (C.utcnow() - C.parse(row["seen"])).total_seconds() > ONLINE:
-        return f"{machine} не на связи"
-    if not (json.loads(row["snapshot"]).get("control") or {}).get("start" if command["action"] == "start" else "stop"):
-        return f"На {machine} это не разрешено: там пульту доступен только просмотр"
+        return f"{machine} не на связи", None
+    if not (json.loads(row["snapshot"]).get("control") or {}).get(RIGHT[command["action"]]):
+        return f"На {machine} это не разрешено. Разрешение даёт update.cmd на той машине", None
     x = Order(machine, command)
     with orders_lock:
         orders[x.id] = x
@@ -167,13 +170,24 @@ def order(machine, command):
         with orders_lock:
             if not x.taken.is_set():
                 del orders[x.id]
-                return f"{machine} не забрал команду, она отменена. Проверьте, что ноутбук не спит"
+                return f"{machine} не забрал команду, она отменена. Проверьте, что ноутбук не спит", None
         if not x.done.wait(REPLY):
-            return f"{machine} забрал команду, но не ответил. Посмотрите в списке сессий, выполнена ли она"
-        return x.error
+            return f"{machine} забрал команду, но не ответил. Посмотрите в списке сессий, выполнена ли она", None
+        return x.error, x.result
     finally:
         with orders_lock:
             orders.pop(x.id, None)
+
+
+def talk(x):
+    """Разговор с агентом, присланный другой машиной: только известные поля, на диск не попадает."""
+    return {"state": text(x.get("state"), 20), "status": text(x.get("status"), 20),
+            "items": [{"who": i["who"], "text": text(i.get("text"), 7000) or ""} for i in records(x.get("items"), launch.SHOWN) if i.get("who") in ("you", "agent", "step")],
+            "asks": [{"id": text(a.get("id"), 40), "tool": text(a.get("tool"), 80), "title": text(a.get("title"), 300), "text": text(a.get("text"), launch.ASK_MAX + 100) or "", "at": when(a.get("at")),
+                      "whole": a.get("whole") is True, "edits": a.get("edits") is True,
+                      "questions": [{"question": text(q.get("question"), 2000) or "", "many": q.get("many") is True,
+                                     "options": [{"label": text(o.get("label"), 300) or "", "about": text(o.get("about"), 600) or ""} for o in records(q.get("options"), 20)]} for q in records(a.get("questions"), 10)]}
+                     for a in records(x.get("asks"), 20)]}
 
 
 def work(machine, data):
@@ -182,7 +196,7 @@ def work(machine, data):
         for d in records(data.get("done"), 50):
             x = orders.get(text(d.get("id"), 40))
             if x and x.machine == machine and x.taken.is_set():
-                x.error = text(d.get("error"), 400)
+                x.error, x.result = text(d.get("error"), 400), talk(d["result"]) if isinstance(d.get("result"), dict) else None
                 x.done.set()
         new = [x for x in orders.values() if x.machine == machine and not x.taken.is_set()]
         for x in new:

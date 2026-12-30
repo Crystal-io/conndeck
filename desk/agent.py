@@ -7,6 +7,8 @@
 Команды с главного ПК по умолчанию не принимаются. Разрешает их только эта машина, поле control в data/agent.json:
   true                                     запуск агентов в папках project_roots и остановка сессий Claude
   {"start": true, "stop": false, "modes": ["plan"]}   точнее: что можно и в каких режимах
+  {"start": true, "stop": true, "talk": true}         ещё читать разговоры фоновых агентов, отвечать им и давать разрешения
+Без talk тексты с этой машины не уходят; true его не включает.
 Портов сборщик не открывает: он сам спрашивает главный ПК, нет ли команд, и каждую проверяет по своим правилам.
 
   python -X utf8 desk/agent.py             работать постоянно
@@ -70,55 +72,71 @@ def rules(cfg):
     if cfg.get("allow_plain"):  # команды только по шифрованной связи
         return None
     if x is True:
-        return {"start": True, "stop": True, "modes": list(launch.MODES)}
+        return {"start": True, "stop": True, "talk": False, "modes": list(launch.MODES)}
     if not isinstance(x, dict):
         return None
     modes = x.get("modes", list(launch.MODES))
-    return {"start": x.get("start") is True, "stop": x.get("stop") is True, "modes": [m for m in launch.MODES if isinstance(modes, list) and m in modes]}
+    return {"start": x.get("start") is True, "stop": x.get("stop") is True, "talk": x.get("talk") is True, "modes": [m for m in launch.MODES if isinstance(modes, list) and m in modes]}
 
 
 def carry_out(x, allowed):
-    """Одна команда с главного ПК. Возвращает текст ошибки или None. Главному ПК на слово не верим: всё проверяем здесь."""
+    """Одна команда с главного ПК. Возвращает (текст ошибки или None, ответ). Главному ПК на слово не верим: всё проверяем здесь."""
     try:
         action = x.get("action")
         if action == "start" and allowed["start"]:
             if x.get("mode") not in allowed["modes"]:
                 raise launch.Refused("Этот режим прав на машине не разрешён")
-            launch.start(x)
+            launch.start(x, allowed["talk"])
         elif action == "end" and allowed["stop"]:
             control.end(x.get("session"))
+        elif action == "read" and allowed["talk"]:
+            return None, tidy(launch.read(x.get("session")))
+        elif action == "reply" and allowed["talk"]:
+            launch.reply(x.get("session"), x.get("text"))
+        elif action == "decide" and allowed["talk"]:
+            launch.decide(x, allowed["modes"])
         else:
             raise launch.Refused("Эта машина такую команду не принимает")
     except launch.Refused as e:
-        return clean(str(e))
+        return clean(str(e)), None
     except subprocess.TimeoutExpired:
-        return "Claude не ответил вовремя. Посмотрите в списке сессий, выполнена ли команда"
+        return "Claude не ответил вовремя. Посмотрите в списке сессий, выполнена ли команда", None
     except Exception as e:
         traceback.print_exc()
-        return clean(f"{type(e).__name__}: {e}")
-    return None
+        return clean(f"{type(e).__name__}: {e}"), None
+    return None, None
+
+
+def tidy(x):
+    """Вырезает похожее на ключи из всего, что уйдёт на главный ПК."""
+    return clean(x) if isinstance(x, str) else [tidy(v) for v in x] if isinstance(x, list) else {k: tidy(v) for k, v in x.items()} if isinstance(x, dict) else x
 
 
 def obey(cfg, allowed, wake):
     """Спрашивает команды и выполняет по одной. Про потерю связи пишет основной цикл."""
-    done = []
+    done, eager, waiting = [], 0, set()
     while True:
         try:
             orders = post(cfg, {"done": done}, "/work").get("orders", [])
             done = []
             for x in orders:
-                error = carry_out(x, allowed)
-                print(C.iso(C.utcnow()), "команда", str(x.get("action"))[:20], str(x.get("project") or x.get("session"))[:80] + ":", error or "выполнено", flush=True)
-                done.append({"id": x.get("id"), "error": error})
-            if done:
+                error, result = carry_out(x, allowed)
+                reading = x.get("action") == "read"
+                reading or print(C.iso(C.utcnow()), "команда", str(x.get("action"))[:20], str(x.get("project") or x.get("session"))[:80] + ":", error or "выполнено", flush=True)
+                done.append({"id": x.get("id"), "error": error, "result": result})
+            now = {a["id"] for a in launch.asks()} if allowed["talk"] else set()
+            if now != waiting or done and not reading:
+                waiting = now
                 wake.set()  # на пульте новое видно сразу, а не через полминуты
+            if done:
+                eager = time.time() + 60  # окно агента открыто: отвечаем быстрее
                 continue
         except RuntimeError:
             time.sleep(10)
         except Exception:
             traceback.print_exc()
             time.sleep(60)
-        time.sleep(ASK_EVERY)
+        time.sleep(1 if time.time() < eager else ASK_EVERY)
 
 
 def rows_to_send(con, own):
@@ -155,6 +173,7 @@ def snapshot(con, own, allowed=None):
         "limits": C.plan_limits(),
         "version": max((v for v in version.values() if v), default=None),
         "control": {**allowed, "projects": sorted(launch.folders()), "problem": launch.problem()} if allowed else None,
+        "jobs": [{"session": j["session"], "name": clean(j["name"]), "project": projects.of(j["cwd"]), "state": j["state"], "at": j["at"]} for j in launch.jobs().values()] if allowed and allowed["talk"] else [],
     }
 
 
@@ -213,16 +232,26 @@ def cycle(cfg, own, slow, allowed=None):
 def setup(path, cfg):
     """Запускает человек на этой машине: update.cmd. С главного ПК включить управление нельзя."""
     now = rules(cfg)
-    print("\nСейчас главный ПК может:", "запускать и останавливать агентов" if now and now["start"] else "только смотреть")
-    print("Разрешить запускать агентов Claude в папках", ", ".join(cfg.get("project_roots", [])), "и останавливать сессии?")
-    said = input("Введите да или нет и нажмите Enter: ").strip().lower()
-    if said in ("да", "д", "yes", "y"):
-        if not (now and now["start"] and now["stop"]):  # уже настроенные вручную ограничения не расширяем
-            cfg["control"] = True
-    elif said in ("нет", "н", "no", "n"):
-        cfg["control"] = False
-    else:
+    can = [text for key, text in (("start", "запускать агентов"), ("stop", "останавливать сессии"), ("talk", "читать разговоры агентов и отвечать им")) if now and now[key]]
+    print("\nСейчас главный ПК может:", ", ".join(can) or "только смотреть")
+
+    def asked(question):
+        print("\n" + question)
+        said = input("Введите да или нет и нажмите Enter: ").strip().lower()
+        if said in ("да", "д", "yes", "y", "нет", "н", "no", "n"):
+            return said[0] in "дy"
         print("Ответ не понят, оставляю как было.")
+
+    run = asked(f"1. Разрешить запускать агентов Claude в папках {', '.join(cfg.get('project_roots', []))} и останавливать сессии?")
+    if run is False:
+        cfg["control"] = False
+    elif run and not (now and now["start"] and now["stop"]):  # уже настроенные вручную режимы не расширяем
+        cfg["control"] = {**(now or {}), "start": True, "stop": True}
+    now = rules(cfg)
+    if now and now["start"]:
+        talk = asked("2. Разрешить читать разговоры фоновых агентов, отвечать им и разрешать их действия?\n   Тексты будут уходить на главный ПК, пока там открыто окно агента. Другие ваши сессии останутся закрытыми.")
+        if talk is not None:
+            cfg["control"] = {**now, "talk": talk}
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         control.powershell("$ErrorActionPreference='Stop'; Stop-ScheduledTask ConnDeck-Agent; Start-Sleep 2; Start-ScheduledTask ConnDeck-Agent")

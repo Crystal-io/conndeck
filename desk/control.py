@@ -148,11 +148,28 @@ def attach(session):
     launch.attach(x["job"])
 
 
-AGENT = {"start": launch.start, "end": lambda x: end(x.get("session"))}
+AGENT = {"start": launch.start, "end": lambda x: end(x.get("session")), "reply": lambda x: launch.reply(x.get("session"), x.get("text")), "decide": launch.decide}
+FIELDS = {"start": ("project", "prompt", "model", "mode"), "end": ("session",), "reply": ("session", "text"), "decide": ("session", "ask", "allow", "text", "answers", "edits"), "read": ("session",)}
+
+
+def remote(machine, action, x):
+    """Просит другую машину; возвращает то, что она прислала в ответ."""
+    error, result = hub.order(str(machine), {"action": action, **{k: x.get(k) for k in FIELDS[action]}})
+    if error:
+        raise Refused(error)
+    return result
+
+
+def talk(x):
+    """Разговор с агентом для открытого окна. Нигде не сохраняется, в журнал не пишется."""
+    try:
+        return remote(x["machine"], "read", x) or {} if x.get("machine") else launch.read(x.get("session"))
+    except Refused as e:
+        return {"error": str(e)}
 
 
 def agent(action, text):
-    """Запуск или остановка агента здесь или на другой машине. Возвращает подпись для журнала, само задание в неё не входит."""
+    """Команда агенту здесь или на другой машине. Возвращает подпись для журнала, тексты в неё не входят."""
     try:
         x = json.loads(text)
         machine, label = x.get("machine"), str(x.get("project" if action == "start" else "name") or "")[:120]
@@ -161,10 +178,7 @@ def agent(action, text):
     label = f"{machine or 'этот компьютер'}: {label}"
     try:
         if machine:
-            fields = ("project", "prompt", "model", "mode") if action == "start" else ("session",)
-            error = hub.order(str(machine), {"action": action, **{k: x.get(k) for k in fields}})
-            if error:
-                raise Refused(error)
+            remote(machine, action, x)
         else:
             AGENT[action](x)
     except Refused as e:
