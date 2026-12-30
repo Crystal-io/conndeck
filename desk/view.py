@@ -331,7 +331,7 @@ def state():
                        "status": {"busy": "running", "waiting": "waiting"}.get(x["status"], "idle"), "started": C.iso(dt.datetime.fromtimestamp(x["started"] / 1000, dt.timezone.utc)) if x["started"] else None,
                        "last": s["last"] if s else None, "app": x["from"] == "claude-desktop", "agent": x["session"] in agent_of,
                        "open": "claude://claude.ai/epitaxy/" + x["host"] if x["host"] else None,
-                       "job": done or ("working" if x["job"] else None), "talk": bool(x["job"]), "detail": detail if done in ("done", "failed", "blocked") else None})
+                       "opener": (control.launcher(x) or {}).get("name"), "job": done or ("working" if x["job"] else None), "talk": bool(x["job"]), "detail": detail if done in ("done", "failed", "blocked") else None})
     here = {x["session"] for x in opened}
     for m in others:
         for o in m["now"]["open"] if m["online"] else []:

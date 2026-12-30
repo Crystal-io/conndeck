@@ -35,6 +35,23 @@ check("задачу не из списка не запустить", code == 200
 check("неизвестное действие", "Неизвестное" in post(b'{"action":"format","target":"D"}')[1])
 srv.shutdown(), srv.server_close()
 
+print("Программа, которая ведёт сессию")
+real, real_sessions, real_open, ran = C.config, control.sessions, getattr(os, "startfile", None), []
+exe, start = os.path.dirname(C.program(os.getpid())), pathlib.Path(work.name) / "start.cmd"
+start.write_text("rem")
+row = {"session": "s1", "pid": os.getpid(), "host": None, "job": None}
+control.sessions, os.startfile = lambda: [row], lambda path, **k: ran.append(path)
+try:
+    C.config = lambda: {"launchers": [{"name": "Моя", "folder": exe, "open": str(start)}]}
+    check("программа найдена", (control.launcher(row) or {}).get("name") == "Моя")
+    check("у сессии приложения её нет", control.launcher({**row, "host": "local_1"}) is None)
+    check("открывается только файл из agents.json", control.act("open", "s1") is None and ran == [str(start)], str(ran))
+    check("чужую сессию не открыть", "закрыта" in (control.act("open", str(start)) or "") and len(ran) == 1)
+    C.config = lambda: {"launchers": [{"name": "Моя", "folder": work.name, "open": str(start)}]}
+    check("чужая программа не подходит", "не указана" in (control.act("open", "s1") or "") and len(ran) == 1)
+finally:
+    C.config, control.sessions, os.startfile = real, real_sessions, real_open
+
 print("Остановка процесса")
 script = pathlib.Path(work.name) / "proba.py"
 script.write_text("import time; time.sleep(120)")
@@ -73,7 +90,7 @@ finally:
     control.powershell("Unregister-ScheduledTask -TaskName $env:DESK_TASK -Confirm:$false", DESK_TASK=NAME)
 con = C.db()
 log = con.execute("SELECT action, ok FROM actions").fetchall()
-check("каждое действие записано", len(log) == 10, str([tuple(x) for x in log]))
+check("каждое действие записано", len(log) == 13, str([tuple(x) for x in log]))
 con.close()
 C.config = real
 

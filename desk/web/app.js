@@ -214,18 +214,50 @@ const titled = (left, project) => el('div', { class: 'titled' }, el('div', {}, l
 const JOB = { done: 'Закончил', failed: 'Не справился', blocked: 'Ждёт вас' };
 const sessionState = s => s.status === 'idle' && s.job === 'failed' ? status('error', JOB.failed) : s.status === 'idle' && s.job === 'done' ? status('ok', JOB.done) : status(s.status);
 function sessionButtons(s) {
-  if (s.machine && !s.stop) return talkButton(s) || el('span', { class: 'small soft' }, 'Только просмотр');
+  if (s.machine && !s.stop) return goButton(s);
   const ask = `Остановить сессию «${s.name}»${s.machine ? ` на ${s.machine}` : ''} вместе с её субагентами?${s.status === 'idle' ? '' : ' Она сейчас работает, незаконченный шаг оборвётся.'} Разговор сохранится, его можно продолжить.`, done = `«${s.name}»: остановлено`;
-  return el('div', { class: 'acts' }, s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : null, talkButton(s),
+  return el('div', { class: 'acts' }, goButton(s, true),
     s.machine ? button('Остановить', 'end', JSON.stringify({ machine: s.machine, session: s.session, name: s.name }), done, ask, 'danger') : button('Остановить', 'kill', s.key, done, ask, 'danger'));
 }
 
 // ---- окно агента: разговор, вопросы и ответ. Тексты живут только в этом окне, пока оно открыто
 let talk = null;
 const talkButton = s => s.talk ? el('button', { class: 'act' + (s.status === 'waiting' ? ' solid' : ''), type: 'button', onclick: () => openTalk(s) }, s.status === 'waiting' ? 'Ответить' : 'Прочитать') : null;
+// куда ведёт сессия: [подпись, действие]. Место есть у каждой, поэтому любую можно нажать
+function goes(s) {
+  if (s.talk) return [s.status === 'waiting' ? 'Ответить' : 'Прочитать', () => openTalk(s)];
+  if (s.open) return ['Открыть в Claude', () => { location.href = s.open; }];
+  if (s.opener) return ['Открыть ' + s.opener, () => act('open', s.session, `Открываю ${s.opener}, вкладка появится через несколько секунд`)];
+  return [s.status === 'waiting' ? 'Где ответить' : 'Как открыть', () => openWhere(s)];
+}
+const goButton = (s, brief) => el('button', { class: 'act' + (s.status === 'waiting' ? ' solid' : ''), type: 'button', disabled: busy.has('open' + s.session), title: goes(s)[0], onclick: goes(s)[1] }, brief && !s.talk && (s.open || s.opener) ? 'Открыть' : goes(s)[0]);
+// вся карточка нажимается; кнопки и ссылки внутри неё работают сами
+const clicks = (node, run) => {
+  node.classList.add('goes');
+  node.addEventListener('click', e => { if (!e.target.closest('a, button') && !String(getSelection())) run(); });
+  return node;
+};
+// вопрос отсюда не показать: объясняем, где на него ответить
+function openWhere(s) {
+  const d = $('#talk'), p = (...x) => el('p', {}, ...x), code = x => el('pre', { tabindex: 0 }, x);
+  if (d.open) return;
+  talk = null;
+  $('#tname').textContent = s.name;
+  $('#tinfo').textContent = [s.machine || 'Этот компьютер', s.project, s.status === 'waiting' ? 'ждёт вашего ответа' : ''].filter(Boolean).join(' · ');
+  $('#titems').replaceChildren(...!s.machine ? [p('Сессия открыта в окне терминала или в другой программе на этом компьютере. Ответьте в том окне.'),
+    el('p', { class: 'small soft' }, 'Если сессию ведёт ваша программа, укажите её в разделе launchers файла my/agents.json, и отсюда она будет открываться одной кнопкой.')]
+    : !s.job ? [p(`Сессия открыта в окне на ${s.machine}. Ответьте там или в приложении Claude, если для неё включён Remote Control.`)]
+    : [p(`${s.machine} не разрешает читать разговоры агентов с этого пульта, поэтому вопрос здесь не показан.`),
+      el('h3', {}, 'Ответить сейчас'), p(`На ${s.machine} откройте PowerShell, вставьте команду и выберите этого агента:`), code('& "$HOME\\.local\\bin\\claude.exe" agents'),
+      el('h3', {}, 'Чтобы отвечать отсюда'), p(`На ${s.machine} в папке ConnDeck выполните команду и ответьте «да» на второй вопрос:`), code('.\\update.cmd'),
+      p('Разрешение действует для агентов, запущенных после этого. Этого агента остановите и запустите заново.')]);
+  $('#task').hidden = true; $('#tform').hidden = true; d.classList.add('short');
+  d.showModal();
+}
 function openTalk(s) {
   const d = $('#talk');
   if (d.open) return;
+  $('#tform').hidden = false; d.classList.remove('short');
   talk = { machine: s.machine || null, session: s.session, name: s.name || 'Без названия', project: s.project, seen: '', ask: null };
   $('#tname').textContent = talk.name;
   $('#titems').replaceChildren(el('p', { class: 'soft' }, talk.machine ? `Спрашиваю ${talk.machine}…` : 'Читаю разговор…'));
@@ -325,7 +357,7 @@ function problemsOf(project) {
   const mine = x => !project || x.project === project;
   return [
     ...(data.alerts || []).filter(mine),
-    ...data.sessions.filter(s => s.status === 'waiting' && !s.agent && mine(s)).map(s => ({ ...s, note: 'Ждёт вашего ответа или разрешения' })),
+    ...data.sessions.filter(s => s.status === 'waiting' && !s.agent && mine(s)).map(s => ({ ...s, own: true, note: 'Ждёт вашего ответа или разрешения' })),
     ...data.agents.filter(a => (a.status === 'waiting' || a.broken) && mine(a)).map(a => ({ ...a, open: a.runs[0] && a.runs[0].open })),
     ...data.automations.filter(a => a.broken && mine(a)),
   ];
@@ -333,9 +365,9 @@ function problemsOf(project) {
 function attention(project) {
   const items = problemsOf(project);
   if (!items.length) return null;
-  return el('div', { class: 'attention' }, items.map(a => el('div', { class: 'alert ' + (a.status === 'waiting' ? 'warn' : 'bad') }, status(a.status, a.remote && a.status === 'late' && 'Молчит'),
+  return el('div', { class: 'attention' }, items.map(a => (a.own ? node => clicks(node, goes(a)[1]) : node => node)(el('div', { class: 'alert ' + (a.status === 'waiting' ? 'warn' : 'bad') }, status(a.status, a.remote && a.status === 'late' && 'Молчит'),
     el('div', {}, el('p', {}, el('b', {}, a.name), ' ', el('span', { class: 'soft' }, a.project), onMachine(a)), a.hint ? el('p', {}, a.hint) : null, a.note ? el('p', { class: 'small soft' }, a.note) : null),
-    a.talk ? talkButton(a) : a.open ? el('a', { class: 'act solid', href: a.open }, 'Открыть в Claude') : a.task ? taskButtons(a) : el('span'))));
+    a.own ? goButton(a) : a.open ? el('a', { class: 'act solid', href: a.open }, 'Открыть в Claude') : a.task ? taskButtons(a) : !project && a.project ? el('a', { class: 'act', href: link(a.project) }, 'К проекту') : el('span')))));
 }
 function headline() {
   const items = problemsOf(), w = items.filter(a => a.status === 'waiting').length, l = items.filter(a => a.status === 'limit').length, b = items.length - w - l, out = [];
@@ -373,9 +405,9 @@ function crew(list) {
   if (!list.length) return el('p', { class: 'card empty' }, 'Открытых сессий Claude нет. Откройте сессию в приложении, и она появится здесь.');
   return el('ul', { class: 'card crew' }, list.map(s => {
     const subs = data.subagents.filter(x => x.session === s.session && x.status === 'running');
-    return el('li', {}, el('div', { class: 'who' }, el('span', { class: 'dot ' + (s.status === 'idle' ? '' : s.status), role: 'img', 'aria-label': STATUS[s.status][0] }), el('b', {}, s.name), el('a', { class: 'small', href: link(s.project) }, s.project), onMachine(s),
-      el('span', { class: 'end small soft' }, s.status === 'waiting' ? 'ждёт вас' : s.status === 'idle' ? (JOB[s.job] || 'свободна').toLowerCase() : 'работает', s.open ? el('a', { class: 'act', href: s.open }, 'Открыть') : talkButton(s))),
-      subs.length ? el('ul', { class: 'kids' }, subs.map(x => el('li', {}, el('span', { class: 'type' }, x.type || 'субагент'), el('span', {}, x.task || 'без описания'), el('span', { class: 'n' }, since(x.started))))) : null);
+    return clicks(el('li', {}, el('div', { class: 'who' }, el('span', { class: 'dot ' + (s.status === 'idle' ? '' : s.status), role: 'img', 'aria-label': STATUS[s.status][0] }), el('b', {}, s.name), el('a', { class: 'small', href: link(s.project) }, s.project), onMachine(s),
+      el('span', { class: 'end small soft' }, s.status === 'waiting' ? 'ждёт вас' : s.status === 'idle' ? (JOB[s.job] || 'свободна').toLowerCase() : 'работает', goButton(s, true))),
+      subs.length ? el('ul', { class: 'kids' }, subs.map(x => el('li', {}, el('span', { class: 'type' }, x.type || 'субагент'), el('span', {}, x.task || 'без описания'), el('span', { class: 'n' }, since(x.started))))) : null), goes(s)[1]);
   }));
 }
 function queue() {
@@ -473,9 +505,9 @@ function sessionRows(list, showProject) {
   if (!list.length) return el('p', { class: 'card empty' }, 'Открытых сессий нет.');
   return table(['Сессия', ...(showProject ? ['Проект'] : []), 'Состояние', 'Субагенты сейчас', 'Открыта с', 'Управление'], list.map(s => {
     const subs = data.subagents.filter(x => x.session === s.session && x.status === 'running');
-    return el('tr', {}, el('td', { class: 'wide' }, el('b', {}, s.name), onMachine(s), s.role ? el('span', { class: 'small soft' }, 'Роль: ' + s.role) : null), showProject ? el('td', {}, el('a', { href: link(s.project) }, s.project)) : null,
+    return clicks(el('tr', {}, el('td', { class: 'wide' }, el('b', {}, s.name), onMachine(s), s.role ? el('span', { class: 'small soft' }, 'Роль: ' + s.role) : null), showProject ? el('td', {}, el('a', { href: link(s.project) }, s.project)) : null,
       el('td', {}, sessionState(s), s.detail ? el('span', { class: 'small soft note' }, s.detail) : null), el('td', { class: 'wide' }, subs.length ? subs.map(x => el('span', { class: 'small' }, `${x.type || 'субагент'}: ${x.task || 'без описания'}`)) : '—'), el('td', { class: 'keep' }, when(s.started)),
-      el('td', {}, sessionButtons(s)));
+      el('td', {}, sessionButtons(s))), goes(s)[1]);
   }));
 }
 function subRows(list, showProject) {
@@ -511,7 +543,7 @@ function processRows() {
       el('td', {}, keys.length ? button(n > 1 ? 'Остановить все' : 'Остановить', 'kill', keys, `${name}: остановлено`, `Остановить ${name}${n > 1 ? `, процессов: ${n}` : ''}? Незаконченная работа оборвётся.`, 'danger') : el('span', { class: 'small soft' }, g.machine ? 'Только просмотр' : 'Это сам пульт')));
   }));
 }
-const ACTIONS = { run: 'Запуск', stop: 'Остановка', pause: 'Пауза', resume: 'Возобновление', kill: 'Остановка процесса', start: 'Запуск агента', end: 'Остановка сессии', attach: 'Открытие терминала', reply: 'Ответ агенту', decide: 'Решение по вопросу агента' };
+const ACTIONS = { run: 'Запуск', stop: 'Остановка', pause: 'Пауза', resume: 'Возобновление', kill: 'Остановка процесса', start: 'Запуск агента', end: 'Остановка сессии', open: 'Открытие программы', attach: 'Открытие терминала', reply: 'Ответ агенту', decide: 'Решение по вопросу агента' };
 function workPage() {
   const d = data;
   const tabs = [
@@ -762,7 +794,7 @@ function notify() {
   if (known && notifying()) {
     items.filter((a, i) => !known.has(keys[i])).slice(0, 3).forEach(a => {
       const n = new Notification(a.status === 'limit' ? a.name : a.status === 'waiting' ? 'Ждёт вас: ' + a.name : 'Сбой: ' + a.name, { body: a.project + (a.note ? '\n' + a.note : ''), tag: a.project + a.name });
-      n.onclick = () => { focus(); location.hash = '#/'; };
+      n.onclick = () => { focus(); location.hash = '#/'; if (a.own && a.talk) openTalk(a); };
     });
   }
   known = new Set(keys);

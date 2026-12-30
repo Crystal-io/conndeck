@@ -63,7 +63,7 @@ def settings(name):
 
 
 def config():
-    return {"project_roots": [], "projects": [], "agents": [], "automations": [], "remote": [], "not_agents": [], "copied_logs": [], **settings("agents.json")}
+    return {"project_roots": [], "projects": [], "agents": [], "automations": [], "remote": [], "not_agents": [], "copied_logs": [], "launchers": [], **settings("agents.json")}
 
 
 def utcnow():
@@ -253,6 +253,19 @@ def born(pid):
     ok = k.GetProcessTimes(ctypes.c_void_p(h), *map(ctypes.byref, t))
     k.CloseHandle(ctypes.c_void_p(h))
     return str(t[0].value) if ok else None
+
+
+def program(pid):
+    """Полный путь программы процесса."""
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, int(pid))
+    if not h:
+        return None
+    size, path = ctypes.c_ulong(32768), ctypes.create_unicode_buffer(32768)
+    ok = k.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, path, ctypes.byref(size))
+    k.CloseHandle(ctypes.c_void_p(h))
+    return path.value if ok else None
 
 
 def open_sessions():

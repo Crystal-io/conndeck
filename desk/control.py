@@ -111,9 +111,27 @@ def sessions():
     for o in C.open_sessions():
         when = C.born(o["pid"])
         if when and str(o.get("procStart") or when) == when:
-            out.append({"key": f"{o['pid']}:{when}", "session": o["sessionId"], "host": o.get("hostSessionId"), "cwd": o.get("cwd"), "name": o.get("name"), "role": o.get("agent"),
+            out.append({"key": f"{o['pid']}:{when}", "pid": o["pid"], "session": o["sessionId"], "host": o.get("hostSessionId"), "cwd": o.get("cwd"), "name": o.get("name"), "role": o.get("agent"),
                         "status": o.get("status"), "waiting": o.get("waitingFor"), "started": o.get("startedAt"), "from": o.get("entrypoint"), "job": o.get("jobId")})
     return out
+
+
+def launcher(x):
+    """Программа из agents.json, которая сама ведёт эту сессию: отвечать на вопросы нужно в ней."""
+    rows = C.config().get("launchers") or []
+    path = C.program(x["pid"]) if rows and not x["host"] and not x["job"] else None
+    return next((r for r in rows if path and C.inside(path, r["folder"])), None)
+
+
+def open_launcher(session):
+    x = next((s for s in sessions() if s["session"] == session), None)
+    r = launcher(x) if x else None
+    if not r:
+        raise Refused("Эта сессия уже закрыта" if not x else "Программа этой сессии не указана в agents.json")
+    if not os.path.isfile(r["open"]):
+        raise Refused(f"Нет файла {r['open']}")
+    os.startfile(r["open"], cwd=os.path.dirname(r["open"]))
+    return r["name"]
 
 
 def kill(key):
@@ -200,6 +218,8 @@ def act(action, target):
             target, error = agent(action, target)
         elif action == "attach":
             attach(target)
+        elif action == "open":
+            target = open_launcher(target)
         else:
             raise Refused("Неизвестное действие")
     except Refused as e:
